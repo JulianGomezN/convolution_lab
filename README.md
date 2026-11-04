@@ -7,21 +7,47 @@ Aplicación de escritorio para Computación Gráfica. Carga una imagen, la sube 
 - Solo se dibuja un quad de 4 vértices en coordenadas de recorte (±1). No hay matrices, cámara ni transformaciones geométricas.
 - Toda la convolución ocurre en los shaders GLSL. La CPU solo calcula los pesos y fija los uniforms.
 
-## Instalación (Windows 11, PowerShell)
+## Instalación
 
-Requiere Python 3.10 o superior (probado con 3.13) y un driver de GPU con OpenGL 3.3. Funciona en Windows nativo, sin WSL.
+Requiere **Python 3.11 a 3.14** y un driver de GPU con OpenGL 3.3. El código es portable entre Windows y Linux; solo cambian los comandos del entorno virtual.
+
+El rango de intérpretes lo marca numpy: desde la versión 2.3 numpy ya no admite Python 3.10, y las ruedas (wheels) precompiladas para Python 3.14 solo aparecen a partir de numpy 2.4. Por eso `requirements.txt` fija `numpy==2.4.1`, que ofrece ruedas para 3.11–3.14 en Windows y Linux. Con pins más antiguos (p. ej. `numpy==2.2.6`) en Python 3.14 no hay rueda y pip intenta compilar numpy desde el código fuente, lo que suele terminar en `metadata-generation-failed`.
+
+Dependencias de ejecución (versiones exactas en `requirements.txt`): moderngl, glfw, Pillow y numpy.
+
+### Windows 11 (PowerShell)
+
+Funciona en Windows nativo, sin WSL.
 
 ```powershell
 cd ruta\al\proyecto
 python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 # Para ejecutar los tests:
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
-Dependencias de ejecución (versiones exactas en `requirements.txt`): moderngl, glfw, Pillow y numpy.
+En Windows el ejecutable del entorno es `.venv\Scripts\python.exe`; es el que se usa en todos los ejemplos de este README.
 
-Si al arrancar aparece "Error de OpenGL" (código 3), lo habitual es que falte el driver del fabricante, que la sesión sea de Escritorio Remoto o que Windows esté usando el "Adaptador de pantalla básico de Microsoft".
+### Linux (bash)
+
+Probado en Arch Linux con Python 3.14. glfw necesita las bibliotecas del sistema de OpenGL y del servidor gráfico (X11 o Wayland); en una instalación de escritorio ya suelen estar. Si falta alguna, instálala con el gestor de paquetes de tu distribución (en Arch, por ejemplo, `sudo pacman -S --needed mesa libglvnd libx11`).
+
+```bash
+cd /ruta/al/proyecto
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+# Para ejecutar los tests:
+.venv/bin/python -m pip install -r requirements-dev.txt
+```
+
+En Linux el ejecutable del entorno es `.venv/bin/python`. Donde los ejemplos de abajo usen `.venv\Scripts\python.exe`, sustitúyelo por `.venv/bin/python` y cambia las barras `\` de las rutas por `/`.
+
+### Errores de OpenGL al arrancar
+
+Si al arrancar aparece "Error de OpenGL" (código 3): en Windows lo habitual es que falte el driver del fabricante, que la sesión sea de Escritorio Remoto o que Windows esté usando el "Adaptador de pantalla básico de Microsoft"; en Linux suele deberse a una sesión remota o sin aceleración, a drivers Mesa/propietarios incompletos o a ejecutar sin un servidor gráfico (X11/Wayland) activo.
 
 ## Ejecución
 
@@ -111,7 +137,9 @@ Los GIF, APNG y WebP animados se leen con Pillow y no necesitan nada más. Para 
 .venv\Scripts\python.exe -m pip install -r requirements-video.txt
 ```
 
-Versiones fijadas en `requirements-video.txt`: imageio==2.38.1 e imageio-ffmpeg==0.6.0. Las ruedas de imageio-ffmpeg para Windows incluyen el ejecutable de ffmpeg, así que no hace falta instalarlo aparte. hypothesis, que usan los tests de propiedades, está en `requirements-dev.txt`.
+Versiones fijadas en `requirements-video.txt`: imageio==2.38.1 e imageio-ffmpeg==0.6.0. Las ruedas de imageio-ffmpeg incluyen el ejecutable de ffmpeg tanto para Windows como para Linux, así que no hace falta instalarlo aparte. hypothesis, que usan los tests de propiedades, está en `requirements-dev.txt`.
+
+En Linux usa `.venv/bin/python` en lugar de `.venv\Scripts\python.exe` para instalar `requirements-video.txt`.
 
 | Backend | Extensiones | Requiere `requirements-video.txt` |
 |---|---|---|
@@ -219,7 +247,13 @@ El requisito R1.4 del spec original (solo moderngl, glfw, Pillow y numpy) se rel
 ## Tests
 
 ```powershell
+# Windows
 .venv\Scripts\python.exe -m pytest
+```
+
+```bash
+# Linux
+.venv/bin/python -m pytest
 ```
 
 Los tests comparan cada shader con una referencia en numpy (error ≤ 1e-4) y comprueban las restricciones del curso sobre el código: sin `mat2/3/4`, sin `texture(`, un único vertex shader sin uniforms y un quad de 4 vértices en ±1. Los tests de GPU usan un contexto OpenGL 3.3 sin ventana; si no hay ninguno disponible, se saltan e indican el motivo. La relación entre requisitos y tests está en `.kiro\specs\laboratorio-convolucion\tasks.md` (matriz de trazabilidad).
@@ -232,4 +266,4 @@ Los tests comparan cada shader con una referencia en numpy (error ≤ 1e-4) y co
 - **Escalado de DPI de Windows.** La ventana se crea con el tamaño solicitado en píxeles físicos. Con escalado del 125 % o más, el framebuffer puede no coincidir; la consola avisa y la imagen se sigue dibujando a su resolución original.
 - **Imágenes mayores que el monitor.** Se avisa y se continúa; parte de la ventana puede quedar fuera de la pantalla. Las capturas y los experimentos salen siempre a resolución completa. Si la imagen supera GL_MAX_TEXTURE_SIZE, termina con código 2.
 - **Valores sRGB sin linealizar** y gris Rec.601 (como OpenCV). El alfa de entrada se ignora y la salida siempre es opaca.
-- **Consola.** Con la salida redirigida a un archivo, Windows usa la codificación cp1252. Por eso la consola escribe "sigma" en lugar de σ; el título de la ventana sí usa σ y α.
+- **Consola.** Con la salida redirigida a un archivo, Windows usa la codificación cp1252. Por eso la consola escribe "sigma" en lugar de σ; el título de la ventana sí usa σ y α. En Linux la consola suele ser UTF-8 y no tiene esta limitación.
