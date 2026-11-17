@@ -241,8 +241,11 @@ Las mallas procedurales (icosferas con subdivisión 0–4 y un nudo toroidal) no
 # Escena 3D procedural como fuente de entrada
 .venv\Scripts\python.exe main.py --scene3d
 
-# Con una malla externa (.ply u .obj) de assets\models\ (requiere requirements-3d.txt para el LOD por decimación)
-.venv\Scripts\python.exe main.py --scene3d assets\models\icosfera_cc0.obj
+# Con una malla externa (.obj u .ply) de assets\models\ (requiere requirements-3d.txt para el LOD por decimación)
+.venv\Scripts\python.exe main.py --scene3d assets\models\prisma_oblicuo_cc0.obj
+
+# Tu propia malla: pasa la ruta a tu .obj (o .ply ASCII); instala antes requirements-3d.txt
+.venv\Scripts\python.exe main.py --scene3d ruta\a\tu_malla.obj
 
 # Experimentos 3D E6-E10 sin ventana: results\experimentos3d_<fecha>\manifest_3d.csv
 .venv\Scripts\python.exe main.py --experiments --scene3d
@@ -292,7 +295,20 @@ La escena procedural funciona sin dependencias extra. Para cargar una **malla ex
 Falta una dependencia opcional 3D: la decimación de mallas externas necesita OpenMesh o fast-simplification; instala con: .venv\Scripts\python.exe -m pip install -r requirements-3d.txt
 ```
 
-El modo 3D procedural (sin `--scene3d ruta`) no necesita nada de esto. El OBJ incluido `assets\models\icosfera_cc0.obj` es una icosfera procedural de dominio público (CC0), generada con `tools\make_model.py`; no usa datos de terceros ni del proyecto Digital Michelangelo.
+El modo 3D procedural (sin `--scene3d ruta`) no necesita nada de esto.
+
+**Cargar tu propio OBJ.** Pasa la ruta a `--scene3d`: `.venv\Scripts\python.exe main.py --scene3d ruta\a\tu_malla.obj`. Se admiten `.obj` y `.ply` ASCII (solo posiciones y caras; se triangulan quads y n-gonos). La app calcula los volúmenes envolventes (esfera / AABB / OBB) a partir de los vértices reales de tu malla y genera 5 niveles de LOD por **decimación**, para lo que necesitas instalar `requirements-3d.txt` (OpenMesh o, como respaldo, fast-simplification); sin ningún backend, la app termina con **código 5**. Si la ruta no existe, no es un archivo, la extensión no se admite o el archivo está corrupto, termina con **código 2** y un mensaje en español que lista las mallas de `assets\models\`.
+
+**OBJ de ejemplo incluidos (CC0).** `assets\models\` trae varias mallas propias de dominio público, generadas de forma determinista con `tools\make_model.py` (no usan datos de terceros ni del proyecto Digital Michelangelo). Están pensadas para que al pulsar **T** se note la diferencia entre los volúmenes envolventes:
+
+| Archivo | Forma | Para qué sirve |
+|---|---|---|
+| `icosfera_cc0.obj` | icosfera (subdiv 2) | casi esférica: esfera, AABB y OBB casi coinciden (referencia) |
+| `prisma_alargado_cc0.obj` | caja alargada 3:1:1 alineada a ejes | la esfera envolvente es mucho mayor que la AABB/OBB; AABB y OBB coinciden |
+| `prisma_oblicuo_cc0.obj` | la misma caja rotada 45° (rotación horneada en los vértices) | los **tres** volúmenes difieren: la OBB (por PCA) ajusta mucho mejor que la AABB |
+| `cruz_cc0.obj` | cruz 3D de tres cajas ortogonales (no convexa) | forma hueca donde los volúmenes desperdician espacio de forma distinta |
+
+Para regenerarlas (son reproducibles bit a bit): `.venv\Scripts\python.exe tools\make_model.py`. La rotación de `prisma_oblicuo_cc0` va horneada en las posiciones de los vértices, no es una rotación por instancia, así que el alambre de volúmenes (que asume que no hay rotación por instancia) sigue alineado.
 
 ### Experimentos 3D (E6–E10)
 

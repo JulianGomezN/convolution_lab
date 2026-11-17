@@ -9,7 +9,17 @@ from src.scene3d import meshio
 from src.scene3d.meshes import icosphere
 
 ROOT = Path(__file__).resolve().parent.parent
-BUNDLED_OBJ = ROOT / "assets" / "models" / "icosfera_cc0.obj"
+MODELS_DIR = ROOT / "assets" / "models"
+BUNDLED_OBJ = MODELS_DIR / "icosfera_cc0.obj"
+
+# OBJ de ejemplo CC0 que deja tools/make_model.py (R29.7). Deben cargarse sin
+# dependencias y producir mallas válidas.
+EXAMPLE_OBJS = (
+    "icosfera_cc0.obj",
+    "prisma_alargado_cc0.obj",
+    "prisma_oblicuo_cc0.obj",
+    "cruz_cc0.obj",
+)
 
 
 def test_bundled_obj_exists_and_loads():
@@ -19,6 +29,32 @@ def test_bundled_obj_exists_and_loads():
     assert mesh.vertex_count > 0
     assert mesh.triangle_count == 320  # icosfera subdiv 2
     assert mesh.normals.shape == mesh.vertices.shape
+
+
+@pytest.mark.parametrize("name", EXAMPLE_OBJS)
+def test_example_objs_exist_and_load(name):
+    # Cada OBJ de ejemplo CC0 se carga con load_mesh y produce una malla coherente.
+    path = MODELS_DIR / name
+    assert path.exists(), f"falta assets/models/{name} (ejecuta tools/make_model.py)"
+    mesh = meshio.load_mesh(path)
+    assert mesh.vertex_count >= 3
+    assert mesh.triangle_count >= 1
+    assert mesh.normals.shape == mesh.vertices.shape
+    # Todos los índices de cara apuntan a vértices existentes (malla válida).
+    assert int(mesh.indices.max()) < mesh.vertex_count
+
+
+def test_example_objs_have_distinct_bounding_volumes():
+    # El prisma oblicuo es el caso que separa esfera, AABB y OBB (sinergia con la
+    # visibilidad de volúmenes): si coincidieran, el ejemplo no demostraría nada.
+    from src.scene3d import volumes
+
+    v = meshio.load_mesh(MODELS_DIR / "prisma_oblicuo_cc0.obj").vertices
+    vol_esf = volumes.bounding_sphere(v).volume()
+    vol_aabb = volumes.aabb(v).volume()
+    vol_obb = volumes.obb(v).volume()
+    # La OBB ajusta mejor que la AABB, y ambas por debajo de la esfera.
+    assert vol_obb < vol_aabb < vol_esf
 
 
 def test_load_obj_roundtrip(tmp_path):
