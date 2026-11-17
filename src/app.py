@@ -30,6 +30,9 @@ from src.pipeline import Processor
 from src.render_pass import Quad, run_pass
 from src.shader_loader import load_program
 from src.texture_loader import ImageLoadError, create_texture, load_image
+from src.scene3d import source as scene3d_source
+from src.scene3d import state3d as s3d
+from src.scene3d.controller import SceneController
 
 APP_NAME = st.APP_NAME
 # Panel lateral único a la izquierda de ancho fijo; la imagen va pegada a su
@@ -88,6 +91,27 @@ KEY_MAP = {
     glfw.KEY_COMMA: st.KEY_COMMA,
     glfw.KEY_HOME: st.KEY_HOME,
     glfw.KEY_O: st.KEY_O,
+}
+# Teclas exclusivas de la etapa 3D (R24.4); solo tienen efecto con --scene3d (R24.6).
+# No colisionan con las 2D (R24.5, verificado en test_state3d).
+KEY_MAP_3D = {
+    glfw.KEY_K: s3d.KEY_CAMERA_TOGGLE,
+    glfw.KEY_J: s3d.KEY_LOD_TOGGLE,
+    glfw.KEY_U: s3d.KEY_LEVEL_VIEW,
+    glfw.KEY_Y: s3d.KEY_SELECTION_TOGGLE,
+    glfw.KEY_T: s3d.KEY_VOLUME_CYCLE,
+    glfw.KEY_F: s3d.KEY_HYSTERESIS_TOGGLE,
+    glfw.KEY_Z: s3d.KEY_WIREFRAME_TOGGLE,
+}
+# Flechas y RePág/AvPág compartidas: su destino (cámara 3D o Canny 2D) lo decide el
+# Modo_Control_3D (R24.2, R24.3).
+_SHARED_3D_FROM_2D = {
+    st.KEY_LEFT: s3d.KEY_LEFT,
+    st.KEY_RIGHT: s3d.KEY_RIGHT,
+    st.KEY_UP: s3d.KEY_UP,
+    st.KEY_DOWN: s3d.KEY_DOWN,
+    st.KEY_PAGE_UP: s3d.KEY_PAGE_UP,
+    st.KEY_PAGE_DOWN: s3d.KEY_PAGE_DOWN,
 }
 # Teclas que responden a la autorrepetición: flechas, RePág/AvPág, punto y coma.
 _REPEATABLE = st.REPEAT_KEYS | st.PLAYBACK_REPEAT_KEYS
@@ -179,10 +203,14 @@ class App:
         image_path: Path,
         settings_path: Path = SETTINGS_PATH,
         source=None,
+        scene=None,
         now=time.perf_counter,
     ):
         # Con `source` (vídeo o animación), `image` es su frame 0.
         self.source = source
+        self.scene = scene  # Scene3DSource; renderiza la entrada en vivo (G1)
+        self.scene_renderer = None  # SceneRenderer; se crea con el contexto
+        self.scene_ctrl = None  # SceneController; coordina estado 3D, cámara y render
         self.player = None  # Player; se crea con el contexto si hay source
         self.now = now  # reloj de pared inyectable (tests)
         self._last_result = None  # (tex, view) del último Processor.run, para present()
@@ -269,7 +297,13 @@ class App:
 
     def _check_sizes(self, max_texture_size: int) -> None:
         w, h = self.size
-        if self.source is not None:
+        if self.scene is not None:
+            kind = "la escena 3D"
+            check_texture_limit(
+                self.image_path, self.size, max_texture_size,
+                error_cls=scene3d_source.Scene3DOpenError, kind=kind,
+            )  # R32.4
+        elif self.source is not None:
             kind = "el vídeo"
             check_texture_limit(
                 self.image_path, self.size, max_texture_size, error_cls=video.VideoOpenError, kind=kind
@@ -302,8 +336,16 @@ class App:
         self.quad = self._keep(Quad(ctx))
         self.prog_display = self._keep(load_program(ctx, "display.frag"))
         self.prog_status = self._keep(load_program(ctx, "status.frag"))
-        self.input_tex = self._keep(create_texture(ctx, self.image))
-        self.player = self._create_player() if self.source is not None else None
+        if self.scene is not None:
+            # Etapa 3D (G1): el renderer posee el FBO; su textura de color es la
+            # entrada del Processor, en lugar de una textura creada desde una imagen.
+            self.scene_ctrl = SceneController(ctx, self.scene, self.scene.settings)
+            self.scene_ctrl.render()  # primer render para tener contenido
+            self.input_tex = self.scene_ctrl.color_texture  # no se libera aquí (lo hace el renderer)
+            self.player = None
+        else:
+            self.input_tex = self._keep(create_texture(ctx, self.image))
+            self.player = self._create_player() if self.source is not None else None
         self.processor = self._keep(Processor(ctx, self.quad, self.input_tex))
         self.screen = RenderTarget.screen(ctx, self.window_size)
         self.status_tex = self._keep(ctx.texture(self.window_size, 4, dtype="f1"))
@@ -338,6 +380,11 @@ class App:
     # --- callbacks ------------------------------------------------------
 
     def _on_key(self, window, key, scancode, action, mods):
+        # Teclas exclusivas 3D, solo con --scene3d (R24.6).
+        if self.scene_ctrl is not None and key in KEY_MAP_3D:
+            if action == glfw.PRESS:
+                self.apply_key_3d(KEY_MAP_3D[key])
+            return
         mapped = KEY_MAP.get(key)
         if mapped is None:
             return  # tecla sin asignar (R16.5)
@@ -359,8 +406,26 @@ class App:
             self.state = new
             glfw.set_window_title(self.window, self._title())
 
+    def apply_key_3d(self, key3d: str) -> None:
+        """Aplica una tecla de la etapa 3D (state3d) y re-renderiza si cambió (R24)."""
+        if self.scene_ctrl is None:
+            return
+        if self.scene_ctrl.handle_key(key3d):
+            # El estado 3D cambió: hay que re-renderizar la escena y reprocesar.
+            self.state = replace(self.state, dirty=True)
+            glfw.set_window_title(self.window, self._title())
+
     def apply_key(self, key: str) -> None:
         """Aplica una tecla de state.py: nuevo estado, acción, consola y título."""
+        # En modo 3D con la cámara activa, las flechas y RePág/AvPág manejan la
+        # cámara en lugar de Canny (R24.2). Si no, siguen con su significado 2D (R24.3).
+        if (
+            self.scene_ctrl is not None
+            and key in _SHARED_3D_FROM_2D
+            and s3d.consumes_shared_key(self.scene_ctrl.state3d, _SHARED_3D_FROM_2D[key])
+        ):
+            self.apply_key_3d(_SHARED_3D_FROM_2D[key])
+            return
         if key == kernels.CUSTOM_KEY and self.watcher.changed():
             # El archivo cambió mientras el kernel personalizado no estaba activo.
             self.reload_settings()
@@ -460,10 +525,28 @@ class App:
 
     def _title(self) -> str:
         title = st.title(self.state, self.image_path.name, self.size, self.last_gpu_ms)
-        if self.player is not None:
+        if self.scene_ctrl is not None:
+            # Con escena 3D: estado del LOD y estadísticas tras el tiempo de GPU (R25.7).
+            title += " | " + s3d.status_label(self.scene_ctrl.state3d)
+            stats = self.scene_ctrl.stats_label()
+            if stats:
+                title += " | " + stats
+        elif self.player is not None:
             # Con vídeo: frame y estado del reproductor tras el tiempo de GPU (R8.5).
             title += " | " + playback.title_suffix(self.player, self.now())
         return title
+
+    def _scene3d_rows(self) -> list[str]:
+        """Filas pequeñas de la sección ESCENA 3D del panel (R25.7)."""
+        ctrl = self.scene_ctrl
+        st3 = ctrl.state3d
+        rows = [
+            s3d.status_label(st3),
+            ctrl.stats_label() or "sin render",
+        ]
+        if self.last_gpu_ms is not None:
+            rows.append(f"GPU 2D: {self.last_gpu_ms:.2f} ms")
+        return rows
 
     def _video_rows(self) -> list[str]:
         """Filas pequeñas de la sección VÍDEO del panel (R8.1–R8.4, R8.8)."""
@@ -564,7 +647,16 @@ class App:
         draw.text((margin, y), "CONVOLUCIÓN", font=self.font_title, fill=PANEL_TITLE)
         y += 30
 
-        if self.player is not None:
+        if self.scene_ctrl is not None:
+            # ESCENA 3D (sustituye a IMAGEN, R22; estadísticas R25.7).
+            header("Escena 3D")
+            w3, h3 = self.scene.size
+            value(f"{w3} x {h3}  ({self.scene.settings.instances} inst.)", fill=PANEL_DIM, font=self.font_small)
+            for line in self._scene3d_rows():
+                draw.text((margin, y), line, font=self.font_small, fill=PANEL_DIM)
+                y += 18
+            gap()
+        elif self.player is not None:
             # VÍDEO (sustituye a IMAGEN, R8.1–R8.4).
             header("Vídeo")
             value(self.image_path.name)
@@ -644,6 +736,10 @@ class App:
         fw, fh = glfw.get_framebuffer_size(self.window)
         if fw == 0 or fh == 0:  # ventana minimizada: no se dibuja
             return False
+        # Etapa 3D (G2): re-renderiza la escena al FBO antes de procesar; su textura
+        # de color es la entrada del Processor (input_tex).
+        if self.scene_ctrl is not None:
+            self.scene_ctrl.render()
         # Tiempo de GPU de las pasadas de procesado, sin la de pantalla (R14.5).
         (tex, view), self.last_gpu_ms = self.timer.measure(lambda: self.processor.run(self.state))
         self._last_result = (tex, view)
@@ -742,6 +838,12 @@ class App:
         # empiezan por "Aviso:", así que se imprimen tal cual.
         video.safe_close(self.source, video.print_warning)
         self.source = None
+        if self.scene_ctrl is not None:
+            try:
+                self.scene_ctrl.release()
+            except Exception:  # noqa: BLE001 - liberar lo posible al salir
+                pass
+            self.scene_ctrl = None
         for obj in reversed(self._resources):
             try:
                 obj.release()
@@ -813,6 +915,30 @@ def run_video(path) -> int:
             app.release()
     finally:
         video.safe_close(source)
+    return 0
+
+
+def run_scene3d(settings_scene3d, mesh_path=None, settings_path: Path = SETTINGS_PATH) -> int:
+    """Abre la escena 3D como fuente de entrada y ejecuta el bucle (R22.1).
+
+    Espejo de run_video: valida la malla externa opcional antes de crear la ventana
+    (Scene3DOpenError → código 2), imprime describe() una vez, y entra en el bucle.
+    El renderer (que posee el FBO) lo crea la App con el contexto; su textura de
+    color es la entrada del Processor (G1).
+    """
+    scene = scene3d_source.open_scene3d(settings_scene3d, mesh_path=mesh_path)
+    print(scene.describe())  # R22.6, una vez antes del primer frame
+    # Placeholder del tamaño del FBO para fijar la ventana; el render real lo llena.
+    w, h = scene.size
+    placeholder = np.zeros((h, w, 4), dtype=np.uint8)
+    label = scene.mesh_path.name if scene.mesh_path is not None else "escena 3D"
+    app = App(placeholder, Path(label), settings_path=settings_path, scene=scene)
+    try:
+        app.init()
+        app.loop()
+    finally:
+        app.release()
+        scene.close()
     return 0
 
 
@@ -929,3 +1055,20 @@ def run_experiments(image_path, quick: bool = False, video: bool = False) -> int
         experiments.run_experiments(ctx, image, experiments.default_out_dir(), quick, extra_columns=extra)
 
     return _headless(image_path, task, video=video)
+
+
+def run_experiments3d(scene3d_settings, quick: bool = False) -> int:
+    """--experiments --scene3d: E6–E10 y manifest_3d.csv sin ventana visible (R30.1)."""
+    from src.scene3d import experiments3d
+
+    with offscreen_context() as ctx:
+        print_gl_info(ctx)
+        max_size = ctx.info["GL_MAX_TEXTURE_SIZE"]
+        check_texture_limit(
+            Path("escena 3D"), tuple(scene3d_settings.fbo_size), max_size,
+            error_cls=scene3d_source.Scene3DOpenError, kind="la escena 3D",
+        )
+        experiments3d.run_experiments3d(
+            ctx, experiments3d.default_out_dir(), scene3d_settings, quick=quick
+        )
+    return 0

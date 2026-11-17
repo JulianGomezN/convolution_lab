@@ -5,5 +5,14 @@
   "canny_sigma": 1.4,
   "alpha": 1.0,
   "canny_high": 0.3,
-  "canny_low_ratio": 0.4
+  "canny_low_ratio": 0.4,
+  "scene3d": {
+    "fbo_size": [1280, 720],
+    "fov_deg": 45.0,
+    "instances": 10000,
+    "seed": 1234,
+    "lod_pixel_thresholds": [64, 32, 16, 8],
+    "hysteresis_band": 4.0,
+    "shapes": ["nudo_toroidal", "icosfera"]
+  }
 }

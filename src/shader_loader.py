@@ -91,9 +91,15 @@ def load_program(
     frag_name: str,
     vert_name: str = VERTEX_SHADER,
     shader_dir: Path = SHADER_DIR,
+    vert_dir: Path | None = None,
 ) -> moderngl.Program:
-    """Compila y enlaza `vert_name` + `frag_name`. Lanza ShaderError con el log traducido."""
-    vert_src, vert_files = preprocess(vert_name, shader_dir)
+    """Compila y enlaza `vert_name` + `frag_name`. Lanza ShaderError con el log traducido.
+
+    `shader_dir` resuelve el fragment (y sus #include); `vert_dir` resuelve el vertex
+    shader (por defecto, el mismo `shader_dir`). Los post-procesos 3D usan el
+    fullscreen.vert de shaders/ y su .frag de shaders/scene3d/.
+    """
+    vert_src, vert_files = preprocess(vert_name, vert_dir or shader_dir)
     frag_src, frag_files = preprocess(frag_name, shader_dir)
     try:
         return ctx.program(vertex_shader=vert_src, fragment_shader=frag_src)

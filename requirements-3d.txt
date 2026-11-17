@@ -1,0 +1,19 @@
+# Dependencias OPCIONALES de la etapa 3D (spec escena-3d-lod, R29).
+# El modo 3D funciona íntegramente con mallas procedurales SIN estas librerías
+# (R29.2). Solo hacen falta para cargar y DECIMAR mallas externas (PLY/OBJ).
+# Sin ningún backend de decimación, pedir decimación externa termina con código 5.
+#
+# Instalación:  .venv\Scripts\python.exe -m pip install -r requirements-3d.txt
+#
+# fast-simplification es el backend de decimación por defecto (métrica cuádrica),
+# con wheels para Python 3.11+ en Windows y Linux: se instala siempre.
+fast-simplification==0.1.13
+#
+# openmesh aporta half-edges, lectura PLY/OBJ, normales y un framework de decimación,
+# pero sus wheels de pip solo cubren Python <= 3.10; en 3.11+ pip intenta compilar
+# desde el código fuente (requiere CMake y un compilador C++) y suele fallar. Por eso
+# se instala solo donde hay wheel (marker python_version < "3.11"); en Python 3.11+
+# usa fast-simplification, o instala openmesh con conda-forge (openmesh-python). Ver
+# design.md (evaluación de OpenMesh). El código elige automáticamente el backend
+# disponible, así que openmesh es opcional y su ausencia no afecta a la decimación.
+openmesh==1.2.1; python_version < "3.11"

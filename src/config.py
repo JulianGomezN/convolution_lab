@@ -38,6 +38,34 @@ NUMERIC_KEYS = {
 }
 
 
+# Valores por defecto del bloque opcional scene3d (spec escena-3d-lod, diseño).
+SCENE3D_DEFAULTS = {
+    "fbo_size": (1280, 720),
+    "fov_deg": 45.0,
+    "instances": 10000,
+    "seed": 1234,
+    "lod_pixel_thresholds": (64.0, 32.0, 16.0, 8.0),
+    "hysteresis_band": 4.0,
+    # Forma por defecto de la escena: el nudo toroidal (alargado y curvado) va primero
+    # para que esfera, AABB y OBB tengan radios efectivos claramente distintos y el
+    # cambio de volumen con T mueva de verdad el nivel de LOD de varias instancias (E).
+    "shapes": ("nudo_toroidal", "icosfera"),
+}
+
+
+@dataclass(frozen=True)
+class Scene3DSettings:
+    """Parámetros de la etapa 3D (bloque opcional "scene3d" de settings.json)."""
+
+    fbo_size: tuple[int, int] = SCENE3D_DEFAULTS["fbo_size"]
+    fov_deg: float = SCENE3D_DEFAULTS["fov_deg"]
+    instances: int = SCENE3D_DEFAULTS["instances"]
+    seed: int = SCENE3D_DEFAULTS["seed"]
+    lod_pixel_thresholds: tuple[float, ...] = SCENE3D_DEFAULTS["lod_pixel_thresholds"]
+    hysteresis_band: float = SCENE3D_DEFAULTS["hysteresis_band"]
+    shapes: tuple[str, ...] = SCENE3D_DEFAULTS["shapes"]
+
+
 @dataclass(frozen=True)
 class Settings:
     custom_kernel: tuple[float, ...]  # 9 pesos, fila superior primero
@@ -47,6 +75,7 @@ class Settings:
     canny_high: float = NUMERIC_KEYS["canny_high"][0]
     canny_low_ratio: float = NUMERIC_KEYS["canny_low_ratio"][0]
     alpha: float = NUMERIC_KEYS["alpha"][0]
+    scene3d: Scene3DSettings = Scene3DSettings()
 
 
 def _is_number(v) -> bool:
@@ -89,6 +118,67 @@ def parse_kernel(value) -> tuple[float, ...]:
     return tuple(float(v) for v in flat)
 
 
+def _require_int(value, name: str, lo: int, hi: int) -> int:
+    if not _is_number(value) or float(value) != int(value):
+        raise ConfigError(f"scene3d.{name} debe ser un entero; vale {value!r}")
+    iv = int(value)
+    if not lo <= iv <= hi:
+        raise ConfigError(f"scene3d.{name} debe estar entre {lo} y {hi}; vale {iv}")
+    return iv
+
+
+def _require_finite(value, name: str, lo: float, hi: float) -> float:
+    if not _is_number(value) or not math.isfinite(value):
+        raise ConfigError(f"scene3d.{name} debe ser un número finito; vale {value!r}")
+    if not lo <= float(value) <= hi:
+        raise ConfigError(f"scene3d.{name} debe estar entre {lo:g} y {hi:g}; vale {value!r}")
+    return float(value)
+
+
+def parse_scene3d(value) -> Scene3DSettings:
+    """Valida el bloque opcional scene3d (spec escena-3d-lod). Claves con default."""
+    if value is None:
+        return Scene3DSettings()
+    if not isinstance(value, dict):
+        raise ConfigError("scene3d debe ser un objeto JSON {...}")
+    d = SCENE3D_DEFAULTS
+
+    size = value.get("fbo_size", list(d["fbo_size"]))
+    if not (isinstance(size, (list, tuple)) and len(size) == 2):
+        raise ConfigError("scene3d.fbo_size debe ser [ancho, alto]")
+    w = _require_int(size[0], "fbo_size[0]", 16, 16384)
+    h = _require_int(size[1], "fbo_size[1]", 16, 16384)
+
+    fov = _require_finite(value.get("fov_deg", d["fov_deg"]), "fov_deg", 1.0, 179.0)
+    instances = _require_int(value.get("instances", d["instances"]), "instances", 1, 1_000_000)
+    seed = _require_int(value.get("seed", d["seed"]), "seed", 0, 2**31 - 1)
+    band = _require_finite(value.get("hysteresis_band", d["hysteresis_band"]), "hysteresis_band", 0.0, 1024.0)
+
+    thr_raw = value.get("lod_pixel_thresholds", list(d["lod_pixel_thresholds"]))
+    if not (isinstance(thr_raw, (list, tuple)) and len(thr_raw) >= 1):
+        raise ConfigError("scene3d.lod_pixel_thresholds debe ser una lista no vacía")
+    thresholds = tuple(
+        _require_finite(t, f"lod_pixel_thresholds[{i}]", 0.0, 1e6) for i, t in enumerate(thr_raw)
+    )
+    if any(thresholds[i] <= thresholds[i + 1] for i in range(len(thresholds) - 1)):
+        raise ConfigError("scene3d.lod_pixel_thresholds debe ser estrictamente decreciente")
+
+    shapes_raw = value.get("shapes", list(d["shapes"]))
+    if not (isinstance(shapes_raw, (list, tuple)) and shapes_raw):
+        raise ConfigError("scene3d.shapes debe ser una lista no vacía de nombres de forma")
+    shapes = tuple(str(s) for s in shapes_raw)
+
+    return Scene3DSettings(
+        fbo_size=(w, h),
+        fov_deg=fov,
+        instances=instances,
+        seed=seed,
+        lod_pixel_thresholds=thresholds,
+        hysteresis_band=band,
+        shapes=shapes,
+    )
+
+
 def load_settings(path: Path = SETTINGS_PATH) -> Settings:
     path = Path(path)
     try:
@@ -111,7 +201,10 @@ def load_settings(path: Path = SETTINGS_PATH) -> Settings:
     if "custom_kernel" not in data:
         raise ConfigError(f"falta la clave custom_kernel en {path}")
     numbers = {key: parse_number(key, data[key]) for key in NUMERIC_KEYS if key in data}
-    return Settings(custom_kernel=parse_kernel(data["custom_kernel"]), data=data, **numbers)
+    scene3d = parse_scene3d(data.get("scene3d"))
+    return Settings(
+        custom_kernel=parse_kernel(data["custom_kernel"]), data=data, scene3d=scene3d, **numbers
+    )
 
 
 class SettingsWatcher:

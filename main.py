@@ -3,8 +3,12 @@ python main.py [--image RUTA | --video RUTA] [--benchmark | --experiments] [--qu
 
 --video reproduce un vídeo o animación (excluyente con --image).
 
-Códigos de salida: 0 normal, 1 error inesperado, 2 error de imagen o de vídeo,
-3 error de OpenGL/GLFW, 4 error de shader, 130 Ctrl+C.
+--scene3d renderiza la escena 3D con LOD como fuente de entrada (excluyente con
+--image y --video).
+
+Códigos de salida: 0 normal, 1 error inesperado, 2 error de imagen, de vídeo o de
+apertura de la escena/malla 3D, 3 error de OpenGL/GLFW, 4 error de shader, 5 falta
+una dependencia opcional 3D (OpenMesh / fast-simplification), 130 Ctrl+C.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ EXIT_UNEXPECTED = 1
 EXIT_IMAGE = 2
 EXIT_GL = 3
 EXIT_SHADER = 4
+EXIT_MISSING_3D_DEP = 5  # falta OpenMesh / fast-simplification para decimación externa (R29.4, R32.2)
 EXIT_INTERRUPTED = 130
 
 # argparse no trae traducción al español; se traducen sus textos fijos para que
@@ -85,6 +90,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"vídeo o animación a reproducir (RUTA); excluyente con --image. "
         f"Extensiones: {pillow} (Pillow) y {ffmpeg} (requieren requirements-video.txt)",
     )
+    source.add_argument(
+        "--scene3d",
+        metavar="MALLA",
+        nargs="?",
+        const="",
+        default=None,
+        help="renderiza la escena 3D con LOD como fuente de entrada; excluyente con "
+        "--image y --video. Opcionalmente una malla externa (.ply, .obj) de assets/models/",
+    )
     batch = parser.add_mutually_exclusive_group()
     batch.add_argument(
         "--benchmark",
@@ -107,12 +121,36 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.video is not None:
+    is_scene3d = args.scene3d is not None
+    if is_scene3d:
+        path = Path("escena 3D")
+    elif args.video is not None:
         path = Path(args.video)
     else:
         path = Path(args.image) if args.image else default_image()
 
     try:
+        if is_scene3d:
+            # --scene3d: la escena 3D es la fuente de entrada (R22). El benchmark y los
+            # experimentos 3D llegan en tareas posteriores; de momento solo el bucle.
+            from src.config import load_settings as _load_settings
+            from src.scene3d.meshio import Missing3DDependencyError
+
+            try:
+                settings = _load_settings(SETTINGS_PATH)
+                scene3d_settings = settings.scene3d
+            except Exception:  # noqa: BLE001 - sin settings válidos, usar defaults
+                from src.config import Scene3DSettings
+
+                scene3d_settings = Scene3DSettings()
+            mesh = args.scene3d if args.scene3d else None  # "" (sin malla) → None
+            try:
+                if args.experiments:
+                    return app.run_experiments3d(scene3d_settings, quick=args.quick)
+                return app.run_scene3d(scene3d_settings, mesh_path=mesh)
+            except Missing3DDependencyError as exc:
+                print(f"Falta una dependencia opcional 3D: {exc}", file=sys.stderr)
+                return EXIT_MISSING_3D_DEP
         # Con --video, el benchmark y los experimentos usan el frame 0 (R11).
         is_video = args.video is not None
         if args.benchmark:

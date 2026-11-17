@@ -69,7 +69,7 @@ Si al arrancar aparece "Error de OpenGL" (código 3): en Windows lo habitual es 
 
 Al arrancar, la consola muestra GL_VERSION, GL_RENDERER, GL_VENDOR y `imagen WxH | ventana WxH`.
 
-Códigos de salida: 0 normal, 1 error inesperado, 2 error de imagen (no existe, no es válida o supera GL_MAX_TEXTURE_SIZE), 3 error de OpenGL/GLFW, 4 error de shader, 130 Ctrl+C.
+Códigos de salida: 0 normal, 1 error inesperado, 2 error de imagen, de vídeo o de apertura de la escena/malla 3D (no existe, no es válida o supera GL_MAX_TEXTURE_SIZE), 3 error de OpenGL/GLFW, 4 error de shader, 5 falta una dependencia opcional 3D (OpenMesh / fast-simplification) para decimar una malla externa, 130 Ctrl+C.
 
 ## Controles
 
@@ -87,6 +87,7 @@ Códigos de salida: 0 normal, 1 error inesperado, 2 error de imagen (no existe, 
 | RePág / AvPág | α de Unsharp (0 a 5, paso 0.25) o umbral alto de Canny (paso 0.05) |
 | C | Pipeline Canny on/off (al salir vuelve al modo anterior) |
 | Izquierda / Derecha | Etapa de Canny: Original, Gris, Blur H, Blur, Gx, Gy, Magnitud, Dirección, NMS, Clasificación, Bordes |
+| L | Modo Lupa |
 | G | Guardar captura del resultado visible en `results\` |
 | P | Benchmark 2D frente a separable con el borde activo (CSV en `results\`) |
 | R | Recargar `config\settings.json` |
@@ -224,6 +225,99 @@ El requisito R1.4 del spec original (solo moderngl, glfw, Pillow y numpy) se rel
 - V11. No se garantiza tiempo real por encima de 1920×1080 a 30 fps. El límite duro sigue siendo GL_MAX_TEXTURE_SIZE; el FPS efectivo del panel deja ver el coste de cada modo.
 - V12. Retroceder un frame con el backend de vídeo puede requerir reabrir el archivo y avanzar hasta el índice pedido, sin latencia máxima fijada, porque ffmpeg no ofrece acceso aleatorio exacto por frame en todos los contenedores.
 
+## Escena 3D (LOD y volúmenes envolventes)
+
+Además de imágenes y vídeos, la app puede usar una **escena 3D con Level of Detail (LOD)** como fuente de entrada, con `--scene3d`. El proyecto pasa a ser un pipeline en dos etapas: una **etapa de geometría** (nueva) dibuja la escena en un framebuffer fuera de pantalla de tamaño fijo, y la **etapa de imagen** (la de siempre) aplica convolución sobre el resultado. La textura de color del render 3D sustituye a la textura de entrada, igual que un frame de vídeo, así que kernels, bordes, Canny, lupa, panel y capturas funcionan sobre ella sin cambios en los shaders 2D.
+
+El LOD de geometría es el análogo del LOD de texturas (mipmaps): se reduce el detalle donde no se nota en pantalla, y el **error visual** de esa reducción se mide con las herramientas de la etapa de imagen (PSNR, SSIM y diferencia de bordes con el Sobel existente). Referencia metodológica: el proyecto *Digital Michelangelo* de Stanford (Levoy et al. 2000) y el sistema **QSplat** (Rusinkiewicz y Levoy 2000), que usa una jerarquía de esferas envolventes para el LOD dependiente de la vista. No se usan ni se descargan datos de ese proyecto; se citan solo como referencia.
+
+**Relajación acotada.** La restricción "sin transformaciones geométricas" (R2) se levanta **solo** para la etapa 3D: sus shaders de `shaders\scene3d\` usan matrices modelo/vista/proyección, construidas con numpy. La etapa de imagen 2D (quad fijo en ±1, `fullscreen.vert` sin uniforms, solo `texelFetch`) no cambia y sus tests siguen protegiéndola. **Sin culling de ningún tipo:** solo LOD. Los volúmenes envolventes miden el tamaño en pantalla, nunca descartan objetos.
+
+Las mallas procedurales (icosferas con subdivisión 0–4 y un nudo toroidal) no necesitan dependencias nuevas: `requirements.txt` sigue con moderngl, glfw, Pillow y numpy. Las matrices de vista y proyección se construyen con numpy. OpenGL 3.3 core como máximo.
+
+### Ejecución
+
+```powershell
+# Escena 3D procedural como fuente de entrada
+.venv\Scripts\python.exe main.py --scene3d
+
+# Con una malla externa (.ply u .obj) de assets\models\ (requiere requirements-3d.txt para el LOD por decimación)
+.venv\Scripts\python.exe main.py --scene3d assets\models\icosfera_cc0.obj
+
+# Experimentos 3D E6-E10 sin ventana: results\experimentos3d_<fecha>\manifest_3d.csv
+.venv\Scripts\python.exe main.py --experiments --scene3d
+```
+
+`--scene3d` es excluyente con `--image` y `--video`. Al abrir, la consola muestra una línea como `Escena 3D: 1280x720 | 10000 instancias | semilla 1234 | formas: icosfera, nudo_toroidal`. El tamaño del framebuffer, el número de instancias, la semilla, los umbrales de LOD y la banda de histéresis se configuran en el bloque `scene3d` de `config\settings.json`.
+
+### Controles 3D
+
+Las flechas y RePág/AvPág las comparten la etapa de imagen (Canny) y la cámara 3D. Una tecla de alternancia (**K**) decide a cuál van: así no hacen falta teclas nuevas que choquen con las existentes ni con el teclado español. Las teclas 3D solo tienen efecto con `--scene3d`.
+
+| Tecla | Acción |
+|---|---|
+| K | Conmuta flechas y RePág/AvPág entre Canny (etapa de imagen) y cámara (etapa 3D) |
+| Flechas (modo cámara) | Orbitar la cámara (yaw/pitch) alrededor del centro de la escena |
+| RePág / AvPág (modo cámara) | Alejar / acercar la cámara (dolly) |
+| J | LOD on/off |
+| U | Vista de niveles coloreada (verde = más detalle, rojo = menos) |
+| Y | Selección de nivel por tamaño proyectado / por distancia |
+| T | Volumen envolvente para el tamaño proyectado: esfera → AABB → OBB (muestra su alambre al cambiar) |
+| F | Histéresis on/off (reduce el popping al cambiar de nivel) |
+| Z | Volúmenes envolventes en alambre on/off (toggle manual, independiente de T) |
+
+Las teclas de la etapa de imagen (1–8, 0, B, N, V, M, X, S, C, L, G, P, R, H) siguen funcionando sobre el render 3D. El panel añade una sección "Escena 3D" con el estado del LOD y las estadísticas (triángulos enviados, llamadas de dibujo, instancias por nivel); el título las resume. El LOD se selecciona por instancia en la CPU con numpy, según el tamaño proyectado del volumen envolvente en píxeles (px ≈ H·r / (d·tan(fov/2))), y las instancias se agrupan por nivel con una llamada de dibujo instanciada por nivel.
+
+**Visibilidad del cambio de volumen.** El radio efectivo de cada volumen se calcula de los vértices reales de la malla cargada (no se asume una icosfera, pensando en la carga futura de mallas OBJ), así que esfera, AABB y OBB dan tamaños proyectados distintos y algunas instancias saltan de nivel de LOD al pulsar **T**. Para notar el cambio sin tener que recordar **Z**, al pulsar **T** se muestra automáticamente el alambre del volumen activo durante la vista actual y se oculta en la siguiente tecla; **Z** lo deja fijo como toggle manual independiente. Cada volumen tiene su color de alambre: **esfera = cian, AABB = verde, OBB = magenta**. El alambre se dibuja como superposición de depuración (sin test de profundidad y con línea más gruesa) para que sea legible sobre la geometría. La escena por defecto usa el nudo toroidal, una forma alargada donde los tres volúmenes difieren con claridad.
+
+### Convolución sobre la escena
+
+- **Contornos estilo cómic:** Sobel sobre el buffer de profundidad y/o de normales del G-buffer (texturas de punto flotante del render 3D).
+- **Bloom:** umbral, desenfoque gaussiano separable (el mismo `blur_1d.frag` de la etapa de imagen) y suma.
+- **Canny** completo sobre el render 3D, igual que sobre una imagen.
+- **Error visual del LOD:** se compara el render con LOD contra el render de máxima calidad con PSNR, SSIM y diferencia de bordes (en numpy, sobre las capturas).
+
+### Mallas externas y OpenMesh (opcional)
+
+La escena procedural funciona sin dependencias extra. Para cargar una **malla externa** (`.ply` u `.obj` de `assets\models\`) y generar sus niveles de LOD por **decimación** hace falta una dependencia opcional, fijada en `requirements-3d.txt`:
+
+```powershell
+# Solo para decimar mallas externas:
+.venv\Scripts\python.exe -m pip install -r requirements-3d.txt
+```
+
+`requirements-3d.txt` instala **fast-simplification** (decimación por métrica cuádrica, con ruedas para Python 3.11+), que es el backend por defecto. **OpenMesh** se intenta solo en Python ≤ 3.10 (marcador `python_version < "3.11"`): sus ruedas de pip no cubren Python 3.11+ y pip intentaría compilar desde el código fuente (requiere CMake y un compilador C++), así que en 3.11+ se omite automáticamente y `pip install -r requirements-3d.txt` no falla por eso. Si necesitas OpenMesh en 3.11+, instálalo con conda-forge (`openmesh-python`) o con CMake disponible. El código elige automáticamente el backend disponible (OpenMesh si está, si no fast-simplification). Evaluación de OpenMesh: aporta estructura de half-edges, lectura de PLY/OBJ, normales y un framework de decimación. Si no hay **ningún** backend instalado y se pide decimar una malla externa, la app termina con **código 5** y un mensaje claro, sin traza:
+
+```text
+Falta una dependencia opcional 3D: la decimación de mallas externas necesita OpenMesh o fast-simplification; instala con: .venv\Scripts\python.exe -m pip install -r requirements-3d.txt
+```
+
+El modo 3D procedural (sin `--scene3d ruta`) no necesita nada de esto. El OBJ incluido `assets\models\icosfera_cc0.obj` es una icosfera procedural de dominio público (CC0), generada con `tools\make_model.py`; no usa datos de terceros ni del proyecto Digital Michelangelo.
+
+### Experimentos 3D (E6–E10)
+
+`main.py --experiments --scene3d` recorre una trayectoria de cámara determinista (mismos fotogramas en cada ejecución) y genera `results\experimentos3d_<fecha>\manifest_3d.csv` con columnas nuevas (instancias, lod_on, volumen, umbral_px, histeresis_on, triángulos, draw_calls, gpu_ms_media, fps, psnr, ssim, dif_bordes, cambios_nivel). Cada experimento mide con calentamiento y repeticiones, como el benchmark 2D.
+
+| Exp. | Qué compara |
+|---|---|
+| E6 | LOD desactivado frente a activado con 1k, 10k y 50k instancias (triángulos, draw calls, tiempo de GPU, FPS) |
+| E7 | Barrido del umbral de tamaño en píxeles frente a error visual (PSNR, SSIM, diferencia de bordes) y rendimiento |
+| E8 | Esfera, AABB y OBB: ajuste y diferencias en la elección de nivel |
+| E9 | Histéresis desactivada frente a activada: número de cambios de nivel (popping) |
+| E10 | Sobel sobre color frente a Sobel sobre profundidad/normales |
+
+### Extensión opcional: jerarquía de esferas al estilo QSplat
+
+`src\scene3d\qsplat.py` construye una jerarquía de esferas envolventes sobre una malla procedural grande y la recorre dependiente de la vista: baja por el árbol hasta que el tamaño proyectado de una esfera es suficientemente pequeño. El árbol solo decide el nivel de detalle; nunca descarta objetos (sin culling). QSplat no implementó transiciones suaves entre niveles; el fundido/geomorphing queda como mejora posible.
+
+### Supuestos (escena 3D)
+
+- El renderer 3D posee su framebuffer W×H de tamaño fijo (de `settings.json`); su textura de color es la entrada de la etapa de imagen. Es un componente con recursos GL, no un lector pasivo de píxeles como el vídeo.
+- La relajación de R2 se aplica solo a `src\scene3d\` y `shaders\scene3d\`, de forma acotada y verificable, igual que R1.4 se relajó solo para el vídeo.
+- Sin culling de ningún tipo; el estado de caras traseras queda fijo (desactivado) y documentado, no es una variable de experimento.
+- OpenMesh y fast-simplification son opcionales (`requirements-3d.txt`); sin ellas el modo 3D procedural funciona íntegro y pedir decimación externa termina con código 5.
+- Las métricas PSNR/SSIM se implementan en numpy (sin scipy ni skimage), para no añadir dependencias.
+
 ## Reproducción de los experimentos
 
 `main.py --experiments` genera todo en una carpeta nueva `results\experimentos_<fecha>\`. `manifest.csv` recoge los parámetros de cada archivo: experimento, modo, kernel o etapa, borde, σ, perfil, α, umbrales y método. E2, E3 y E5 usan el borde replicate, que no oscurece el marco; E1 recorre los 4. El resto de parámetros son los valores por defecto (normalización activa, σ de Canny 1.4, umbral alto 0.3 y bajo 0.12, separable).
@@ -256,7 +350,7 @@ El requisito R1.4 del spec original (solo moderngl, glfw, Pillow y numpy) se rel
 .venv/bin/python -m pytest
 ```
 
-Los tests comparan cada shader con una referencia en numpy (error ≤ 1e-4) y comprueban las restricciones del curso sobre el código: sin `mat2/3/4`, sin `texture(`, un único vertex shader sin uniforms y un quad de 4 vértices en ±1. Los tests de GPU usan un contexto OpenGL 3.3 sin ventana; si no hay ninguno disponible, se saltan e indican el motivo. La relación entre requisitos y tests está en `.kiro\specs\laboratorio-convolucion\tasks.md` (matriz de trazabilidad).
+Los tests comparan cada shader con una referencia en numpy (error ≤ 1e-4) y comprueban las restricciones del curso sobre el código: sin `mat2/3/4`, sin `texture(`, un único vertex shader sin uniforms y un quad de 4 vértices en ±1. Esas comprobaciones de restricciones se aplican a los shaders 2D de `shaders\`; los shaders 3D de `shaders\scene3d\` tienen sus propias reglas (OpenGL 3.3 core, sin funciones posteriores), ya que usan matrices legítimamente. Los tests de GPU usan un contexto OpenGL 3.3 sin ventana; si no hay ninguno disponible, se saltan e indican el motivo. Los tests que dependen de OpenMesh o fast-simplification se saltan si esas librerías no están instaladas. La relación entre requisitos y tests está en `.kiro\specs\laboratorio-convolucion\tasks.md` y, para la etapa 3D, en `.kiro\specs\escena-3d-lod\tasks.md` (matrices de trazabilidad).
 
 ## Limitaciones conocidas
 
@@ -267,3 +361,5 @@ Los tests comparan cada shader con una referencia en numpy (error ≤ 1e-4) y co
 - **Imágenes mayores que el monitor.** Se avisa y se continúa; parte de la ventana puede quedar fuera de la pantalla. Las capturas y los experimentos salen siempre a resolución completa. Si la imagen supera GL_MAX_TEXTURE_SIZE, termina con código 2.
 - **Valores sRGB sin linealizar** y gris Rec.601 (como OpenCV). El alfa de entrada se ignora y la salida siempre es opaca.
 - **Consola.** Con la salida redirigida a un archivo, Windows usa la codificación cp1252. Por eso la consola escribe "sigma" en lugar de σ; el título de la ventana sí usa σ y α. En Linux la consola suele ser UTF-8 y no tiene esta limitación.
+- **Escena 3D sin culling.** La etapa 3D solo implementa LOD, nunca culling (ni frustum, ni occlusion, ni descarte por volúmenes). Se dibujan todas las instancias en cada fotograma; lo único que varía los triángulos enviados es el nivel de LOD. El estado de caras traseras queda fijo (desactivado) y documentado, no es una variable de experimento. El tiempo real por encima de decenas de miles de instancias depende de la GPU; el FPS del panel deja ver el coste.
+- **Decimación de mallas externas opcional.** Cargar una malla externa con LOD por decimación necesita un backend de `requirements-3d.txt`; sin ninguno, la app termina con código 5 y el modo 3D procedural sigue funcionando. fast-simplification se instala en Python 3.11+ y es el backend por defecto; OpenMesh solo se intenta en Python ≤ 3.10 (sus ruedas no cubren 3.11+ y requerirían compilar con CMake). Por eso `pip install -r requirements-3d.txt` no falla en Python 3.11+: simplemente omite OpenMesh.
