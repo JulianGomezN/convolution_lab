@@ -227,6 +227,8 @@ El requisito R1.4 del spec original (solo moderngl, glfw, Pillow y numpy) se rel
 
 ## Escena 3D (LOD y volúmenes envolventes)
 
+📄 **Informe de la implementación del LOD:** [reports/informe-lod.md](reports/informe-lod.md)
+
 Además de imágenes y vídeos, la app puede usar una **escena 3D con Level of Detail (LOD)** como fuente de entrada, con `--scene3d`. El proyecto pasa a ser un pipeline en dos etapas: una **etapa de geometría** (nueva) dibuja la escena en un framebuffer fuera de pantalla de tamaño fijo, y la **etapa de imagen** (la de siempre) aplica convolución sobre el resultado. La textura de color del render 3D sustituye a la textura de entrada, igual que un frame de vídeo, así que kernels, bordes, Canny, lupa, panel y capturas funcionan sobre ella sin cambios en los shaders 2D.
 
 El LOD de geometría es el análogo del LOD de texturas (mipmaps): se reduce el detalle donde no se nota en pantalla, y el **error visual** de esa reducción se mide con las herramientas de la etapa de imagen (PSNR, SSIM y diferencia de bordes con el Sobel existente). Referencia metodológica: el proyecto *Digital Michelangelo* de Stanford (Levoy et al. 2000) y el sistema **QSplat** (Rusinkiewicz y Levoy 2000), que usa una jerarquía de esferas envolventes para el LOD dependiente de la vista. No se usan ni se descargan datos de ese proyecto; se citan solo como referencia.
