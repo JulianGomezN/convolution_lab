@@ -5,7 +5,8 @@ color RGBA8 (entrada de la etapa de imagen), normales en punto flotante y
 profundidad (z-buffer). Dibuja la escena con instancing (R23.4), iluminación difusa
 (R23.3) y una llamada de dibujo instanciada por nivel de LOD (R25.4, se usa desde la
 tarea 28). GL_CULL_FACE queda DESACTIVADO de forma fija y documentada (R19.2): sin
-culling de ningún tipo (R19), solo LOD.
+culling de caras. El único culling es el occlusion culling activable de la Fase 11
+(R37): `query_boxes` lanza occlusion queries y el controlador decide qué dibujar.
 
 Las matrices modelo/vista/proyección (relajación acotada R18) se construyen con numpy
 (camera.py) y se suben a shaders/scene3d/. moderngl espera las matrices en orden
@@ -82,6 +83,7 @@ class SceneRenderer:
         self._vaos: list = []
         self._wire_buffers: list = []
         self._wire_vaos: list = []
+        self._query_pool: list = []  # occlusion queries reutilizadas (Fase 11)
 
     # -- mallas ----------------------------------------------------------
 
@@ -90,6 +92,25 @@ class SceneRenderer:
         if key not in self._gpu_meshes:
             self._gpu_meshes[key] = GpuMesh(self.ctx, mesh)
         return self._gpu_meshes[key]
+
+    def release_meshes(self) -> None:
+        """Libera todas las mallas cacheadas y vacía el caché (M7.5).
+
+        Se llama al cambiar de modelo, antes de subir los niveles del modelo nuevo:
+        las claves 0..k del modelo nuevo coinciden con las del anterior y, sin vaciar
+        el caché, `upload_mesh` devolvería las mallas viejas. Primero se liberan los
+        VAOs del último frame (referencian los VBO/IBO que se van a liberar). No toca
+        el FBO ni los programas: el renderer sigue siendo usable.
+        """
+        self._release_frame()
+        for gm in self._gpu_meshes.values():
+            gm.release()
+        self._gpu_meshes.clear()
+
+    @property
+    def live_mesh_count(self) -> int:
+        """Número de `GpuMesh` vivos en el caché (M7.5)."""
+        return len(self._gpu_meshes)
 
     # -- render ----------------------------------------------------------
 
@@ -117,6 +138,21 @@ class SceneRenderer:
         grupo es una sola llamada de dibujo instanciada (una por nivel). Sin culling:
         se dibujan todas las instancias de cada grupo (R19.4).
         """
+        self.begin_frame(view, proj, level_view=level_view, clear_color=clear_color)
+        return self.draw_groups(groups, level_view=level_view, level_colors=level_colors)
+
+    def begin_frame(
+        self,
+        view: np.ndarray,
+        proj: np.ndarray,
+        level_view: bool = False,
+        clear_color: tuple[float, float, float, float] = (0.06, 0.07, 0.10, 1.0),
+    ) -> None:
+        """Prepara un fotograma: estado GL fijo, limpieza del FBO y uniforms (R39.1).
+
+        Separado de `draw_groups` para que la oclusión de la Fase 11 pueda dibujar los
+        ocluidores, lanzar las queries y dibujar después el resto en el mismo FBO.
+        """
         import moderngl
 
         self.ctx.enable(moderngl.DEPTH_TEST)
@@ -139,6 +175,20 @@ class SceneRenderer:
         # Limpiar VAOs y buffers de instancia del frame anterior.
         self._release_frame()
 
+    def draw_groups(
+        self,
+        groups: list[tuple[GpuMesh, np.ndarray, np.ndarray]],
+        level_view: bool = False,
+        level_colors: np.ndarray | None = None,
+    ) -> dict:
+        """Dibuja grupos (una llamada instanciada por grupo) sobre el fotograma actual.
+
+        Requiere `begin_frame` antes. Devuelve las estadísticas de estos grupos.
+        """
+        import moderngl
+
+        self.fbo.use()
+        self.ctx.enable(moderngl.DEPTH_TEST)
         triangles = 0
         draw_calls = 0
         instances_per_level: dict[int, int] = {}
@@ -221,6 +271,61 @@ class SceneRenderer:
             pass
         self.ctx.enable(moderngl.DEPTH_TEST)
 
+    def query_boxes(self, mins, maxs, view: np.ndarray, proj: np.ndarray) -> np.ndarray:
+        """Occlusion queries de cajas contra el z-buffer actual (Fase 11, R39).
+
+        Dibuja la AABB de cada caja (12 triángulos, coordenadas de mundo) con el test
+        de profundidad activo pero SIN escribir color ni profundidad, con una
+        `GL_SAMPLES_PASSED` por caja. Lanza todas las queries antes de leer ninguna:
+        la primera lectura espera a la GPU y el resto ya están disponibles (una sola
+        espera por fotograma). Devuelve las muestras que pasan por caja (M,) int64.
+        Las máscaras de color y profundidad se restauran siempre (R39.4).
+        """
+        import moderngl
+
+        from src.scene3d.occlusion import box_triangles
+
+        lo = np.asarray(mins, dtype=np.float64).reshape(-1, 3)
+        m = len(lo)
+        if m == 0:
+            return np.zeros(0, dtype=np.int64)
+        verts = box_triangles(lo, maxs)
+        buf = self.ctx.buffer(np.ascontiguousarray(verts).tobytes())
+        vao = self.ctx.vertex_array(self.prog_wire, [(buf, "3f", "in_pos")])
+        prev_color = self.fbo.color_mask
+        prev_depth = self.fbo.depth_mask
+        try:
+            self.fbo.color_mask = tuple((False,) * 4 for _ in prev_color)
+            self.fbo.depth_mask = False
+            self.fbo.use()  # aplica las máscaras del FBO
+            self.ctx.viewport = (0, 0, *self.size)
+            self.ctx.enable(moderngl.DEPTH_TEST)
+            self.prog_wire["u_view"].write(_mat_bytes(view))
+            self.prog_wire["u_proj"].write(_mat_bytes(proj))
+            self.prog_wire["u_model"].write(_mat_bytes(self._identity))
+            # Pool de queries reutilizado entre fotogramas: moderngl 5.13 no expone
+            # Query.release(), así que crear cientos por fotograma las filtraría.
+            while len(self._query_pool) < m:
+                self._query_pool.append(self.ctx.query(samples=True))
+            queries = self._query_pool[:m]
+            for k, q in enumerate(queries):
+                with q:
+                    vao.render(moderngl.TRIANGLES, vertices=36, first=36 * k)
+            samples = np.array([q.samples for q in queries], dtype=np.int64)
+        finally:
+            self.fbo.color_mask = prev_color
+            self.fbo.depth_mask = prev_depth
+            self.fbo.use()
+            vao.release()
+            buf.release()
+        return samples
+
+    def read_depth(self) -> np.ndarray:
+        """Profundidad del FBO como H×W float32 (para tests de R39.1)."""
+        w, h = self.size
+        data = self.depth_tex.read()
+        return np.frombuffer(data, dtype=np.float32).reshape(h, w).copy()
+
     @staticmethod
     def _pack_instances(models: np.ndarray, levels: np.ndarray) -> np.ndarray:
         """Empaqueta (I,4,4) modelos (column-major) + (I,) niveles en filas de 17 floats."""
@@ -254,10 +359,7 @@ class SceneRenderer:
         self._wire_buffers.clear()
 
     def release(self) -> None:
-        self._release_frame()
-        for gm in self._gpu_meshes.values():
-            gm.release()
-        self._gpu_meshes.clear()
+        self.release_meshes()
         self.fbo.release()
         self.color_tex.release()
         self.normal_tex.release()

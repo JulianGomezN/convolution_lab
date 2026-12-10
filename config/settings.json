@@ -13,6 +13,16 @@
     "seed": 1234,
     "lod_pixel_thresholds": [64, 32, 16, 8],
     "hysteresis_band": 4.0,
-    "shapes": ["nudo_toroidal", "icosfera"]
+    "shapes": ["nudo_toroidal", "icosfera"],
+    "bvh_leaf_size": 8,
+    "bvh_sah_bins": 12,
+    "bvh_group_px": 64.0,
+    "model_max_bytes": 52428800,
+    "model_max_vertices": 500000,
+    "model_max_triangles": 500000,
+    "occlusion_bvh_depth": 6,
+    "occlusion_occluder_frac": 0.25,
+    "occlusion_min_samples": 0,
+    "extent": 20
   }
 }

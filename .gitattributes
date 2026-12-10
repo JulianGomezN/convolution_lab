@@ -1,0 +1,3 @@
+# Los OBJ de ejemplo se comparan byte a byte con la salida de tools/make_model.py
+# (saltos \n); sin conversión de fin de línea aunque core.autocrlf esté activo.
+*.obj -text

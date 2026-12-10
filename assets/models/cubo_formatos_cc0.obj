@@ -1,0 +1,41 @@
+# cubo_formatos_cc0 - cubo de prueba de formatos OBJ escrito a mano
+# CC0 (dominio publico), generada por tools/make_model.py; no usa datos de terceros.
+# Ejercita caras quad, v/vt/vn, v//vn, v/vt, indices negativos, o, g, s, usemtl y comentarios.
+o cubo_formatos
+v -1 -1 -1
+v 1 -1 -1
+v 1 1 -1
+v -1 1 -1
+v -1 -1 1   # comentario al final de una linea v
+v 1 -1 1
+v 1 1 1
+v -1 1 1
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 -1
+vn 0 0 1
+vn 0 -1 0
+vn 0 1 0
+vn -1 0 0
+vn 1 0 0
+g caras_z
+usemtl gris
+s off
+# z-: forma v/vt/vn
+f 1/1/1 4/4/1 3/3/1 2/2/1
+# z+: forma v//vn
+f 5//2 6//2 7//2 8//2
+g caras_y
+usemtl blanco
+# y-: forma v con indices negativos (-8 = 1, -7 = 2, -3 = 6, -4 = 5)
+f -8 -7 -3 -4
+# y+: forma v/vt con indices negativos en v y vt
+f -5/-4 -1/-1 -2/-2 -6/-3
+g caras_x
+usemtl negro
+# x-: forma v/vt/vn con indices negativos
+f -8/-4/-2 -4/-3/-2 -1/-2/-2 -5/-1/-2
+# x+: forma v simple
+f 2 3 7 6 # comentario al final de una linea f

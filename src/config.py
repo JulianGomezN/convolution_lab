@@ -50,6 +50,25 @@ SCENE3D_DEFAULTS = {
     # para que esfera, AABB y OBB tengan radios efectivos claramente distintos y el
     # cambio de volumen con T mueva de verdad el nivel de LOD de varias instancias (E).
     "shapes": ("nudo_toroidal", "icosfera"),
+    # BVH sobre las instancias (Fase 10, R33.6): tamaño de hoja, bins de la SAH y
+    # umbral en píxeles del modo de LOD por grupos.
+    "bvh_leaf_size": 8,
+    "bvh_sah_bins": 12,
+    "bvh_group_px": 64.0,
+    # Límites_de_Modelo (spec carga-modelos-obj, S9/M4.4): tamaño máximo del archivo
+    # y número máximo de vértices y triángulos de un modelo cargado o importado.
+    "model_max_bytes": 52_428_800,
+    "model_max_vertices": 500_000,
+    "model_max_triangles": 500_000,
+    # Oclusión (Fase 11, R40.5): profundidad de la BVH donde se lanzan las queries,
+    # fracción de nodos más cercanos que se dibujan como ocluidores y muestras mínimas
+    # para considerar visible un candidato.
+    "occlusion_bvh_depth": 6,
+    "occlusion_occluder_frac": 0.25,
+    "occlusion_min_samples": 0,
+    # Semilado del cubo donde se reparten las instancias (R23.4). E12 usa 8 para la
+    # escena densa (R41.1); la app y E6–E11 usan 20.
+    "extent": 20.0,
 }
 
 
@@ -64,6 +83,16 @@ class Scene3DSettings:
     lod_pixel_thresholds: tuple[float, ...] = SCENE3D_DEFAULTS["lod_pixel_thresholds"]
     hysteresis_band: float = SCENE3D_DEFAULTS["hysteresis_band"]
     shapes: tuple[str, ...] = SCENE3D_DEFAULTS["shapes"]
+    bvh_leaf_size: int = SCENE3D_DEFAULTS["bvh_leaf_size"]
+    bvh_sah_bins: int = SCENE3D_DEFAULTS["bvh_sah_bins"]
+    bvh_group_px: float = SCENE3D_DEFAULTS["bvh_group_px"]
+    model_max_bytes: int = SCENE3D_DEFAULTS["model_max_bytes"]
+    model_max_vertices: int = SCENE3D_DEFAULTS["model_max_vertices"]
+    model_max_triangles: int = SCENE3D_DEFAULTS["model_max_triangles"]
+    occlusion_bvh_depth: int = SCENE3D_DEFAULTS["occlusion_bvh_depth"]
+    occlusion_occluder_frac: float = SCENE3D_DEFAULTS["occlusion_occluder_frac"]
+    occlusion_min_samples: int = SCENE3D_DEFAULTS["occlusion_min_samples"]
+    extent: float = SCENE3D_DEFAULTS["extent"]
 
 
 @dataclass(frozen=True)
@@ -168,7 +197,40 @@ def parse_scene3d(value) -> Scene3DSettings:
         raise ConfigError("scene3d.shapes debe ser una lista no vacía de nombres de forma")
     shapes = tuple(str(s) for s in shapes_raw)
 
+    leaf = _require_int(value.get("bvh_leaf_size", d["bvh_leaf_size"]), "bvh_leaf_size", 1, 256)
+    bins = _require_int(value.get("bvh_sah_bins", d["bvh_sah_bins"]), "bvh_sah_bins", 2, 256)
+    group_px = _require_finite(value.get("bvh_group_px", d["bvh_group_px"]), "bvh_group_px", 0.0, 1e6)
+
+    # Límites_de_Modelo (M4.5): enteros > 0; si no, ConfigError con nombre y valor.
+    model_limits = {
+        key: _require_int(value.get(key, d[key]), key, 1, 2**63 - 1)
+        for key in ("model_max_bytes", "model_max_vertices", "model_max_triangles")
+    }
+
+    occ_depth = _require_int(
+        value.get("occlusion_bvh_depth", d["occlusion_bvh_depth"]), "occlusion_bvh_depth", 0, 64
+    )
+    occ_frac = _require_finite(
+        value.get("occlusion_occluder_frac", d["occlusion_occluder_frac"]),
+        "occlusion_occluder_frac", 0.0, 1.0,
+    )
+    occ_samples = _require_int(
+        value.get("occlusion_min_samples", d["occlusion_min_samples"]),
+        "occlusion_min_samples", 0, 2**31 - 1,
+    )
+    extent = _require_finite(value.get("extent", d["extent"]), "extent", 0.0, 1e4)
+    if extent <= 0.0:
+        raise ConfigError(f"scene3d.extent debe ser mayor que 0; vale {extent!r}")
+
     return Scene3DSettings(
+        **model_limits,
+        bvh_leaf_size=leaf,
+        bvh_sah_bins=bins,
+        bvh_group_px=group_px,
+        occlusion_bvh_depth=occ_depth,
+        occlusion_occluder_frac=occ_frac,
+        occlusion_min_samples=occ_samples,
+        extent=extent,
         fbo_size=(w, h),
         fov_deg=fov,
         instances=instances,

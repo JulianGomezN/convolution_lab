@@ -6,6 +6,10 @@ python main.py [--image RUTA | --video RUTA] [--benchmark | --experiments] [--qu
 --scene3d renderiza la escena 3D con LOD como fuente de entrada (excluyente con
 --image y --video).
 
+--list-models lista el catálogo de modelos 3D e --import-model RUTA importa un
+modelo a assets/models/importados/; ambos terminan sin abrir ventana y son
+excluyentes con --image, --video, --scene3d, --experiments y entre sí.
+
 Códigos de salida: 0 normal, 1 error inesperado, 2 error de imagen, de vídeo o de
 apertura de la escena/malla 3D, 3 error de OpenGL/GLFW, 4 error de shader, 5 falta
 una dependencia opcional 3D (OpenMesh / fast-simplification), 130 Ctrl+C.
@@ -97,7 +101,24 @@ def build_parser() -> argparse.ArgumentParser:
         const="",
         default=None,
         help="renderiza la escena 3D con LOD como fuente de entrada; excluyente con "
-        "--image y --video. Opcionalmente una malla externa (.ply, .obj) de assets/models/",
+        "--image y --video. Opcionalmente una malla externa (.ply, .obj) de assets/models/ "
+        "(ver --list-models)",
+    )
+    # --list-models e --import-model comparten el grupo de la fuente (excluyentes con
+    # --image, --video, --scene3d y entre sí, M1.5, M5.11); la exclusión con
+    # --experiments (otro grupo) se comprueba en main() con parser.error.
+    source.add_argument(
+        "--list-models",
+        action="store_true",
+        help="lista el catálogo de modelos 3D (procedural, incluidos de assets/models/ e "
+        "importados de assets/models/importados/) con origen, licencia, vértices y "
+        "triángulos, o el motivo del rechazo, y termina sin abrir ventana",
+    )
+    source.add_argument(
+        "--import-model",
+        metavar="RUTA",
+        help="valida un modelo .obj o .ply y lo copia a assets/models/importados/ para "
+        "usarlo con --scene3d; termina sin abrir ventana (código 2 si se rechaza)",
     )
     batch = parser.add_mutually_exclusive_group()
     batch.add_argument(
@@ -112,6 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="genera los experimentos E1-E5 y manifest.csv en results/experimentos_<fecha>/",
     )
     parser.add_argument(
+        "--instancias",
+        metavar="N",
+        type=int,
+        help="con --scene3d, número de instancias de la escena (sustituye a scene3d.instances "
+        "de settings.json); --instancias 1 muestra un solo modelo en el centro, sin réplicas",
+    )
+    parser.add_argument(
         "--quick",
         action="store_true",
         help="con --benchmark o --experiments: menos repeticiones del benchmark (1 de calentamiento y 5 medidas)",
@@ -119,9 +147,48 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_scene3d_settings():
+    """Bloque `scene3d` de settings.json; si no se puede leer, los valores por defecto."""
+    from src.config import load_settings as _load_settings
+
+    try:
+        return _load_settings(SETTINGS_PATH).scene3d
+    except Exception:  # noqa: BLE001 - sin settings válidos, usar defaults
+        from src.config import Scene3DSettings
+
+        return Scene3DSettings()
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # Subcomandos de modelos: sin ventana; excluyentes con --experiments y --benchmark
+    # (los demás choques los detecta el grupo de la fuente). parser.error → código 2.
+    model_flag = (
+        "--list-models" if args.list_models
+        else "--import-model" if args.import_model is not None
+        else None
+    )
+    if model_flag is not None:
+        for other, used in (("--experiments", args.experiments), ("--benchmark", args.benchmark)):
+            if used:
+                parser.error(f"argumento {model_flag}: no se permite junto con el argumento {other}")
+        try:
+            settings3d = _load_scene3d_settings()
+            if args.list_models:
+                return app.list_models(settings3d)
+            return app.import_model_cli(args.import_model, settings3d)
+        except KeyboardInterrupt:
+            print("Interrumpido por el usuario (Ctrl+C).", file=sys.stderr)
+            return EXIT_INTERRUPTED
+        except Exception:  # noqa: BLE001 - manejador de nivel superior
+            print("Error inesperado:", file=sys.stderr)
+            traceback.print_exc()
+            return EXIT_UNEXPECTED
+
     is_scene3d = args.scene3d is not None
+    if args.instancias is not None and not is_scene3d:
+        parser.error("argumento --instancias: solo se permite con --scene3d")
     if is_scene3d:
         path = Path("escena 3D")
     elif args.video is not None:
@@ -133,16 +200,17 @@ def main(argv: list[str] | None = None) -> int:
         if is_scene3d:
             # --scene3d: la escena 3D es la fuente de entrada (R22). El benchmark y los
             # experimentos 3D llegan en tareas posteriores; de momento solo el bucle.
-            from src.config import load_settings as _load_settings
             from src.scene3d.meshio import Missing3DDependencyError
 
-            try:
-                settings = _load_settings(SETTINGS_PATH)
-                scene3d_settings = settings.scene3d
-            except Exception:  # noqa: BLE001 - sin settings válidos, usar defaults
-                from src.config import Scene3DSettings
+            scene3d_settings = _load_scene3d_settings()
+            if args.instancias is not None:
+                if args.experiments:
+                    parser.error("argumento --instancias: no se permite junto con --experiments")
+                if not 1 <= args.instancias <= 1_000_000:
+                    parser.error("argumento --instancias: debe estar entre 1 y 1000000")
+                import dataclasses
 
-                scene3d_settings = Scene3DSettings()
+                scene3d_settings = dataclasses.replace(scene3d_settings, instances=args.instancias)
             mesh = args.scene3d if args.scene3d else None  # "" (sin malla) → None
             try:
                 if args.experiments:

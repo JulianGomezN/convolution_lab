@@ -10,3 +10,11 @@ results/*
 
 # Documentacion de Kiro
 .kiro/
+
+# Modelos 3D importados por el usuario (--import-model o arrastre); los incluidos sí se versionan
+assets/models/importados/
+
+# Modelo de terceros: el original pesa 406 MiB (GitHub rechaza archivos > 100 MB) y su
+# licencia no está verificada; la versión reducida con tools/reduce_model.py tampoco
+# se versiona hasta confirmar que la licencia permite redistribuirla.
+assets/models/SP2_Pocketwatch*.obj

@@ -229,6 +229,8 @@ El requisito R1.4 del spec original (solo moderngl, glfw, Pillow y numpy) se rel
 
 📄 **Informe de la implementación del LOD:** [reports/informe-lod.md](reports/informe-lod.md)
 
+📄 **Presentación de la BVH y las occlusion queries:** [reports/presentacion-bvh-oclusion.md](reports/presentacion-bvh-oclusion.md)
+
 Además de imágenes y vídeos, la app puede usar una **escena 3D con Level of Detail (LOD)** como fuente de entrada, con `--scene3d`. El proyecto pasa a ser un pipeline en dos etapas: una **etapa de geometría** (nueva) dibuja la escena en un framebuffer fuera de pantalla de tamaño fijo, y la **etapa de imagen** (la de siempre) aplica convolución sobre el resultado. La textura de color del render 3D sustituye a la textura de entrada, igual que un frame de vídeo, así que kernels, bordes, Canny, lupa, panel y capturas funcionan sobre ella sin cambios en los shaders 2D.
 
 El LOD de geometría es el análogo del LOD de texturas (mipmaps): se reduce el detalle donde no se nota en pantalla, y el **error visual** de esa reducción se mide con las herramientas de la etapa de imagen (PSNR, SSIM y diferencia de bordes con el Sobel existente). Referencia metodológica: el proyecto *Digital Michelangelo* de Stanford (Levoy et al. 2000) y el sistema **QSplat** (Rusinkiewicz y Levoy 2000), que usa una jerarquía de esferas envolventes para el LOD dependiente de la vista. No se usan ni se descargan datos de ese proyecto; se citan solo como referencia.
@@ -249,11 +251,23 @@ Las mallas procedurales (icosferas con subdivisión 0–4 y un nudo toroidal) no
 # Tu propia malla: pasa la ruta a tu .obj (o .ply ASCII); instala antes requirements-3d.txt
 .venv\Scripts\python.exe main.py --scene3d ruta\a\tu_malla.obj
 
-# Experimentos 3D E6-E10 sin ventana: results\experimentos3d_<fecha>\manifest_3d.csv
+# Experimentos 3D E6-E12 sin ventana: results\experimentos3d_<fecha>\manifest_3d.csv
 .venv\Scripts\python.exe main.py --experiments --scene3d
+
+# Catálogo de modelos e importación (sin ventana)
+.venv\Scripts\python.exe main.py --list-models
+.venv\Scripts\python.exe main.py --import-model ruta\a\tu_malla.obj
 ```
 
-`--scene3d` es excluyente con `--image` y `--video`. Al abrir, la consola muestra una línea como `Escena 3D: 1280x720 | 10000 instancias | semilla 1234 | formas: icosfera, nudo_toroidal`. El tamaño del framebuffer, el número de instancias, la semilla, los umbrales de LOD y la banda de histéresis se configuran en el bloque `scene3d` de `config\settings.json`.
+`--scene3d` es excluyente con `--image` y `--video`. Al abrir, la consola muestra una línea como `Escena 3D: 1280x720 | 10000 instancias | semilla 1234 | formas: nudo_toroidal, icosfera | BVH SAH: hoja <= 8, 12 bins, grupos 64 px`. El tamaño del framebuffer, el número de instancias, la semilla, los umbrales de LOD y la banda de histéresis se configuran en el bloque `scene3d` de `config\settings.json`.
+
+**Ver un solo modelo, sin réplicas.** Con `--instancias 1` la escena tiene una única instancia en el centro (escala 1, donde mira la cámara), en lugar de las miles de copias de `settings.json`. Sirve para inspeccionar un modelo cargado; el LOD se ve al alejar la cámara (K y RePág) y A/D siguen cambiando de modelo:
+
+```powershell
+.venv\Scripts\python.exe main.py --scene3d assets\models\SP2_Pocketwatch_20k.obj --instancias 1
+```
+
+`--instancias N` sustituye a `scene3d.instances` solo en esa ejecución; solo se admite con `--scene3d` (no con `--experiments`) y entre 1 y 1.000.000.
 
 ### Controles 3D
 
@@ -270,6 +284,12 @@ Las flechas y RePág/AvPág las comparten la etapa de imagen (Canny) y la cámar
 | T | Volumen envolvente para el tamaño proyectado: esfera → AABB → OBB (muestra su alambre al cambiar) |
 | F | Histéresis on/off (reduce el popping al cambiar de nivel) |
 | Z | Volúmenes envolventes en alambre on/off (toggle manual, independiente de T) |
+| I | Modo de LOD: por instancia → BVH exacto → BVH grupos (ver "Jerarquía de volúmenes envolventes") |
+| W | Alambre de la BVH on/off |
+| Q / E | Bajar / subir la profundidad de la BVH mostrada en el alambre |
+| F2 | Occlusion queries: apagada → medir → culling (ver "Occlusion queries") |
+| A | Modelo anterior del catálogo (ver "Catálogo de modelos e importación") |
+| D | Modelo siguiente del catálogo |
 
 Las teclas de la etapa de imagen (1–8, 0, B, N, V, M, X, S, C, L, G, P, R, H) siguen funcionando sobre el render 3D. El panel añade una sección "Escena 3D" con el estado del LOD y las estadísticas (triángulos enviados, llamadas de dibujo, instancias por nivel); el título las resume. El LOD se selecciona por instancia en la CPU con numpy, según el tamaño proyectado del volumen envolvente en píxeles (px ≈ H·r / (d·tan(fov/2))), y las instancias se agrupan por nivel con una llamada de dibujo instanciada por nivel.
 
@@ -299,7 +319,7 @@ Falta una dependencia opcional 3D: la decimación de mallas externas necesita Op
 
 El modo 3D procedural (sin `--scene3d ruta`) no necesita nada de esto.
 
-**Cargar tu propio OBJ.** Pasa la ruta a `--scene3d`: `.venv\Scripts\python.exe main.py --scene3d ruta\a\tu_malla.obj`. Se admiten `.obj` y `.ply` ASCII (solo posiciones y caras; se triangulan quads y n-gonos). La app calcula los volúmenes envolventes (esfera / AABB / OBB) a partir de los vértices reales de tu malla y genera 5 niveles de LOD por **decimación**, para lo que necesitas instalar `requirements-3d.txt` (OpenMesh o, como respaldo, fast-simplification); sin ningún backend, la app termina con **código 5**. Si la ruta no existe, no es un archivo, la extensión no se admite o el archivo está corrupto, termina con **código 2** y un mensaje en español que lista las mallas de `assets\models\`.
+**Cargar tu propio OBJ.** Pasa la ruta a `--scene3d`: `.venv\Scripts\python.exe main.py --scene3d ruta\a\tu_malla.obj`. Se admiten `.obj` y `.ply` ASCII (solo posiciones y caras; se triangulan quads y n-gonos). La malla se valida y se normaliza (ver "Normalización") y la app calcula los volúmenes envolventes (esfera / AABB / OBB) a partir de sus vértices reales y genera hasta 5 niveles de LOD por **decimación** (se descarta un nivel que no reduce triángulos), para lo que necesitas instalar `requirements-3d.txt` (OpenMesh o, como respaldo, fast-simplification); sin ningún backend, la app termina con **código 5**. Si la ruta no existe, no es un archivo, la extensión no se admite, el archivo está corrupto o no supera el validador, termina con **código 2** y un mensaje en español que lista por separado los modelos incluidos de `assets\models\` y los importados de `assets\models\importados\`.
 
 **OBJ de ejemplo incluidos (CC0).** `assets\models\` trae varias mallas propias de dominio público, generadas de forma determinista con `tools\make_model.py` (no usan datos de terceros ni del proyecto Digital Michelangelo). Están pensadas para que al pulsar **T** se note la diferencia entre los volúmenes envolventes:
 
@@ -309,10 +329,50 @@ El modo 3D procedural (sin `--scene3d ruta`) no necesita nada de esto.
 | `prisma_alargado_cc0.obj` | caja alargada 3:1:1 alineada a ejes | la esfera envolvente es mucho mayor que la AABB/OBB; AABB y OBB coinciden |
 | `prisma_oblicuo_cc0.obj` | la misma caja rotada 45° (rotación horneada en los vértices) | los **tres** volúmenes difieren: la OBB (por PCA) ajusta mucho mejor que la AABB |
 | `cruz_cc0.obj` | cruz 3D de tres cajas ortogonales (no convexa) | forma hueca donde los volúmenes desperdician espacio de forma distinta |
+| `toro_cc0.obj` | toro con agujero central (R = 1, r = 0.35) | aplanado: la esfera sobra en un eje; AABB y OBB ajustan mejor |
+| `capsula_oblicua_cc0.obj` | cápsula alargada rotada en X, Y y Z (rotación horneada) | caso más claro de volumen OBB < AABB < esfera |
+| `helice_cc0.obj` | tubo helicoidal de 3 vueltas con tapas (no convexo) | mucho espacio vacío dentro de cualquier volumen; LOD de una forma fina |
+| `terreno_cc0.obj` | campo de alturas 40×40 con ruido de semilla fija | casi plano: la esfera desperdicia mucho; prueba de decimación de una superficie abierta |
+| `cubo_formatos_cc0.obj` | cubo escrito a mano (8 vértices, 12 triángulos) | prueba del lector OBJ: quads, `v/vt/vn`, `v//vn`, `v/vt`, índices negativos, `o`, `g`, `s`, `usemtl` y comentarios |
 
-Para regenerarlas (son reproducibles bit a bit): `.venv\Scripts\python.exe tools\make_model.py`. La rotación de `prisma_oblicuo_cc0` va horneada en las posiciones de los vértices, no es una rotación por instancia, así que el alambre de volúmenes (que asume que no hay rotación por instancia) sigue alineado.
+Para regenerarlas (son reproducibles bit a bit): `.venv\Scripts\python.exe tools\make_model.py`. El generador escribe con el mismo escritor OBJ de la app (`src\scene3d\meshio.py`: 9 cifras significativas por coordenada `float32`, saltos `\n`); los 4 OBJ originales se regeneraron una vez con él, así que sus bytes cambiaron pero su geometría no. `.gitattributes` marca `*.obj` como `-text` para que git no convierta los saltos de línea y los tests byte a byte sigan pasando con `core.autocrlf`. Las rotaciones de `prisma_oblicuo_cc0` y `capsula_oblicua_cc0` van horneadas en las posiciones de los vértices, no son rotaciones por instancia, así que el alambre de volúmenes (que asume que no hay rotación por instancia) sigue alineado.
 
-### Experimentos 3D (E6–E10)
+### Catálogo de modelos e importación
+
+**Catálogo.** La escena 3D recorre una lista de modelos en este orden: la forma procedural primero, después los modelos incluidos de `assets\models\` y luego los importados de `assets\models\importados\`, cada grupo en orden alfabético (solo `.obj`/`.ply`, sin distinguir mayúsculas). `--list-models` lo imprime sin abrir ventana, con origen, licencia y número de vértices y triángulos de cada entrada, o el motivo si un archivo no supera el validador. Si abres un archivo de fuera de esas carpetas con `--scene3d RUTA`, se añade al catálogo justo después de la procedural, con origen "(línea de comandos)".
+
+**Cambiar de modelo (A / D).** Con `--scene3d`, **A** carga el modelo anterior y **D** el siguiente, de forma circular. Cada pulsación vuelve a leer las carpetas, así que un archivo copiado a mano aparece sin reiniciar. Se conserva el estado 3D (cámara, LOD, volumen, histéresis, modo BVH; la profundidad mostrada de la BVH se acota a la del modelo nuevo) y se mantiene el número de instancias. El panel y el título muestran el nombre del modelo, su posición `k/n` y los triángulos del nivel 0. Si un modelo no es válido, se mantiene el anterior, el índice avanza a la entrada rechazada (la siguiente pulsación sigue desde ahí) y el motivo aparece en consola y panel.
+
+**Importar (`--import-model RUTA`).** Valida el `.obj` o `.ply` y copia sus bytes originales a `assets\models\importados\` (la carpeta se crea si falta), sin abrir ventana. El nombre se sanea: minúsculas, sin tildes, caracteres fuera de `a-z 0-9 _ -` cambiados por `_`, como mucho 64 caracteres, y sufijo `_obj` para nombres reservados de Windows (`CON`, `NUL`, `COM1`…). Si ya existe un archivo con el mismo nombre y el mismo contenido, no se copia nada y se informa de que "ya estaba importado"; si el contenido es distinto, se usa el primer sufijo libre (`_2`, `_3`, …). Termina con código 0 si se importa o ya existía y con código 2 si se rechaza; un rechazo no deja cambios en `importados\`. Avisa si el OBJ usa `mtllib`/`usemtl` (los `.mtl` y texturas no se copian) y si falta el backend de decimación.
+
+**Arrastrar a la ventana.** Con `--scene3d`, suelta un archivo desde el explorador sobre la ventana: se importa igual que con `--import-model` y se carga al momento. Si sueltas varios, solo se procesa el **primer** `.obj`/`.ply` y la consola dice cuántos se ignoran; si ninguno es admitido, se muestran las extensiones admitidas y se mantiene el modelo actual. Con `--image` o `--video` el arrastre no hace nada (la consola indica que solo funciona con `--scene3d`).
+
+**Sin backend de decimación.** Al arrancar, `--scene3d RUTA` con una malla externa y sin OpenMesh ni fast-simplification termina con **código 5**, como antes. En ejecución (A/D o arrastre) la app no se cierra: mantiene el modelo actual y muestra en consola y panel qué falta y la orden `pip install -r requirements-3d.txt`. La forma procedural sigue disponible sin backend. `--import-model` sí copia el archivo sin backend, con un aviso.
+
+**Límites (bloque `scene3d` de `config\settings.json`).** El validador rechaza, con un mensaje en español, los modelos que superan estos límites; los tres son enteros positivos y opcionales:
+
+| Clave | Por defecto | Qué limita |
+|---|---|---|
+| `model_max_bytes` | 52428800 (50 MiB) | tamaño del archivo; se comprueba antes de leerlo |
+| `model_max_vertices` | 500000 | vértices tras la limpieza |
+| `model_max_triangles` | 500000 | triángulos tras la limpieza |
+
+Además rechaza coordenadas NaN o infinitas (indicando el vértice) y mallas degeneradas (sin triángulos o de radio 0). Antes de comprobar los límites limpia la malla: quita triángulos con índices repetidos o de área cero y vértices sin usar, conservando el orden.
+
+**Normalización.** Todo modelo cargado de archivo (incluidos, importados o de línea de comandos) se centra (centro del AABB en el origen) y se escala de forma uniforme a radio 1 de su esfera envolvente antes de generar el LOD, así que todos se ven a un tamaño parecido con la misma cámara. Por eso los modelos incluidos se ven algo distintos que antes de esta ampliación. El archivo en disco no se modifica. La escena procedural no se normaliza, para que los experimentos E6–E11 den los mismos resultados.
+
+**Formato OBJ admitido.**
+
+- `v x y z` (se usan los tres primeros valores; se ignoran `w` y colores extra) y `f` con las formas `v`, `v/vt`, `v/vt/vn` y `v//vn`; solo se usa el índice de vértice.
+- Índices negativos (relativos al último vértice leído); quads y n-gonos se triangulan en abanico (correcto en polígonos convexos).
+- Comentarios `#` en línea propia o al final de línea; continuación de línea con `\` final.
+- Texto UTF-8 (con o sin BOM) o, si no lo es, Latin-1.
+- Se ignoran `vt`, `vn`, `vp`, `o`, `g`, `s`, `l`, `p`, `usemtl`, `mtllib` y sentencias desconocidas: no hay materiales, texturas, UV ni normales del archivo (las normales se recalculan). El `.mtl` no se lee.
+- Un índice 0 o fuera de rango, o una línea `v` con menos de tres números, se rechaza indicando el número de línea.
+
+**Licencias.** `assets\models\importados\` está en `.gitignore`: los modelos importados se quedan en tu equipo y no se suben al repositorio. Su licencia es responsabilidad de quien los aporta; `--list-models` los marca como "aportado por el usuario". Los modelos incluidos son CC0.
+
+### Experimentos 3D (E6–E12)
 
 `main.py --experiments --scene3d` recorre una trayectoria de cámara determinista (mismos fotogramas en cada ejecución) y genera `results\experimentos3d_<fecha>\manifest_3d.csv` con columnas nuevas (instancias, lod_on, volumen, umbral_px, histeresis_on, triángulos, draw_calls, gpu_ms_media, fps, psnr, ssim, dif_bordes, cambios_nivel). Cada experimento mide con calentamiento y repeticiones, como el benchmark 2D.
 
@@ -323,6 +383,67 @@ Para regenerarlas (son reproducibles bit a bit): `.venv\Scripts\python.exe tools
 | E8 | Esfera, AABB y OBB: ajuste y diferencias en la elección de nivel |
 | E9 | Histéresis desactivada frente a activada: número de cambios de nivel (popping) |
 | E10 | Sobel sobre color frente a Sobel sobre profundidad/normales |
+| E11 | BVH: modos de LOD por instancia, BVH exacto y BVH grupos (CPU, nodos visitados, error, popping) y construcción por volumen (tiempo, profundidad, solapamiento) |
+| E12 | Occlusion culling apagado frente a activo, en la escena normal y en una densa (instancias dibujadas, nodos ocultos, GPU/CPU ms, PSNR/SSIM) |
+
+### Jerarquía de volúmenes envolventes (BVH) sobre las instancias (Fase 10)
+
+`src\scene3d\bvh.py` construye, al abrir la escena, una **BVH** (árbol binario) sobre las N instancias. Cada nodo cubre un grupo de instancias y guarda tres volúmenes que las contienen: **esfera, AABB y OBB**. **T** elige cuál se usa, igual que para el LOD por instancia. La BVH **solo decide el nivel de detalle y se visualiza; nunca descarta objetos** (no hay frustum ni occlusion culling): todas las N instancias se dibujan siempre.
+
+**Construcción (SAH).** Partición recursiva con la *heurística de área de superficie* por bins: en cada nodo se prueban `bvh_sah_bins` cortes por eje sobre los centros de las instancias y se elige el que minimiza `A(izq)·n_izq + A(der)·n_der`, con A el área de la AABB de cada lado. Un nodo es hoja con `bvh_leaf_size` instancias o menos, o cuando partir no mejora el coste (hasta 4·`bvh_leaf_size`). La construcción es determinista. Los volúmenes de los nodos se calculan de abajo arriba: unión de AABB, esfera mínima que contiene las dos esferas hijas, y OBB por PCA sobre las esquinas de las OBB hijas. Como las instancias no rotan, el volumen de cada instancia es exacto (escala uniforme + traslación de la malla base).
+
+**Modos de LOD (tecla I).**
+
+| Modo | Cómo elige el nivel |
+|---|---|
+| por instancia | Fuerza bruta (lo de siempre): px de cada instancia con numpy |
+| BVH exacto | Recorre el árbol. Si las cotas del tamaño proyectado de un nodo (distancia mínima/máxima a la caja de centros y radio mínimo/máximo) caen en un solo nivel, asigna ese nivel a todo el nodo sin calcular sus instancias. Da **exactamente** el mismo resultado que por instancia. Con histéresis baja siempre hasta las hojas |
+| BVH grupos | HLOD sencillo: baja mientras el volumen activo del nodo se vea mayor que `bvh_group_px` píxeles; todas las instancias del nodo de corte reciben el nivel del grupo (radio medio del grupo a la distancia de su centro). Más grueso, por grupos |
+
+**Teclas.**
+
+| Tecla | Acción |
+|---|---|
+| I | Modo de LOD: por instancia → BVH exacto → BVH grupos |
+| W | Alambre de la BVH on/off (nodos de la profundidad elegida, con el volumen activo y su color, atenuado con la profundidad) |
+| Q / E | Bajar / subir la profundidad del árbol mostrada (0 = raíz; acotada a la profundidad máxima) |
+
+**Z** sigue siendo el alambre por instancia. El alambre de la BVH dibuja el corte del árbol a esa profundidad (los nodos de esa profundidad y las hojas menos profundas, como mucho 2048). El panel muestra una fila `BVH: modo | prof d/max | alambre | visitados: n` y el título añade los nodos visitados por la selección. Parámetros en `config\settings.json` (bloque `scene3d`): `bvh_leaf_size` (8), `bvh_sah_bins` (12) y `bvh_group_px` (64).
+
+**Limitaciones.** Sin rotación por instancia: si se añadiera, los volúmenes de instancia (y el alambre) tendrían que usar la matriz modelo completa. La escena es estática, así que la BVH se construye una sola vez (≈1 s con 10k instancias). Sin culling: la BVH no reduce las instancias dibujadas, solo cómo se decide su nivel.
+
+**E11.** `--experiments --scene3d` añade las filas `E11` a `manifest_3d.csv`, con las columnas nuevas `lod_modo`, `cpu_ms_seleccion`, `nodos_visitados`, `bvh_build_ms`, `bvh_profundidad`, `bvh_nodos` y `bvh_solapamiento`:
+
+- Filas `lod_modo = construccion` (una por volumen): tiempo de construcción (SAH + volúmenes de ese tipo), profundidad, nodos y **solapamiento** = media de (volumen hijo izq. + volumen hijo der.) / volumen del padre. Cuanto menor, más ajustada la jerarquía; las OBB suelen dar el menor.
+- Filas `instancia`, `bvh_exacto` y `bvh_grupos` (este último con esfera, AABB y OBB): tiempo medio de CPU de la selección y nodos visitados en la trayectoria, triángulos, PSNR/SSIM frente al máximo detalle y cambios de nivel. En `bvh_exacto`, triángulos, PSNR, SSIM y cambios de nivel coinciden con `instancia` (comprobación de exactitud); lo que cambia es el coste. `bvh_grupos` muestra cuánto error y popping introduce agrupar.
+
+Con numpy, la fuerza bruta ya es muy rápida (una sola operación vectorizada sobre N), así que el modo exacto no siempre gana en tiempo de CPU; su ventaja se ve en los **nodos visitados** frente a N cuando la cámara está lejos. Esa comparación es uno de los resultados de E11.
+
+### Occlusion queries y occlusion culling activable (Fase 11)
+
+La escena puede descartar grupos de objetos tapados por otros usando **occlusion queries** de OpenGL 3.3 (`GL_SAMPLES_PASSED`, `ctx.query(samples=True)` en moderngl). Es la única excepción a la regla "sin culling" del proyecto: una **relajación acotada** (G19/R37 en el spec), activable con **F2** y **apagada por defecto**. Con la oclusión apagada, la app, los tests y los experimentos E6–E11 se comportan exactamente como antes y dibujan las N instancias. `GL_CULL_FACE` sigue fijo y desactivado.
+
+**Algoritmo de dos fases**, sobre los nodos de la BVH de la Fase 10:
+
+1. Se toma el corte de la BVH a la profundidad `occlusion_bvh_depth` y se ordenan sus nodos por distancia del ojo a su caja. La fracción `occlusion_occluder_frac` más cercana son los **ocluidores**: sus instancias se dibujan primero, normalmente.
+2. Para cada uno de los demás nodos (**candidatos**) se dibuja su AABB contra ese z-buffer, sin escribir color ni profundidad, dentro de una occlusion query. Todas las queries se lanzan en un lote y se leen en el mismo fotograma (una sola espera a la GPU).
+3. Se dibujan los candidatos con más de `occlusion_min_samples` muestras visibles. Un candidato con el ojo dentro de su caja (o casi) se da por visible sin query, para evitar el falso "oculto" que produce el recorte del plano cercano.
+
+Es **conservador**: como las instancias no rotan, la caja de un nodo contiene las de todas sus instancias, así que si ninguna muestra de la caja pasa el test de profundidad, ninguna instancia del nodo se vería. La imagen con culling es la misma que sin él salvo, como mucho, algún píxel de borde.
+
+| F2 | Qué hace |
+|---|---|
+| apagada | Camino de siempre: sin queries, se dibujan las N instancias |
+| medir | Lanza las queries y cuenta lo que se descartaría, pero dibuja todo (para comparar) |
+| culling | No dibuja los nodos ocultos |
+
+El panel muestra `Oclusión: modo | consultados n | ocultos m | descartadas k` y el título añade las instancias ocultas. Con **W** activo y la oclusión en medir o culling, las cajas de los nodos ocultos se dibujan en rojo sobre el alambre de la BVH. Los niveles de LOD (y la histéresis) se siguen calculando para las N instancias; el culling solo decide cuáles se dibujan.
+
+Parámetros en `config\settings.json` (bloque `scene3d`): `occlusion_bvh_depth` (6), `occlusion_occluder_frac` (0,25) y `occlusion_min_samples` (0). `extent` (20) es el semilado del cubo donde se reparten las instancias.
+
+**E12.** `--experiments --scene3d` añade filas `E12` a `manifest_3d.csv`, con las columnas `oclusion_modo`, `escena`, `instancias_dibujadas`, `nodos_consultados`, `nodos_ocultos`, `ocluidores_frac` y `cpu_ms_oclusion`. Para cada cantidad de instancias hay una fila `apagado` (referencia) y otra `culling`; con 10.000 instancias se repite con una **escena densa** (`escena = densa`, mismos objetos en un cubo de semilado 8 en lugar de 20, solo en el experimento) y se barre `ocluidores_frac` (0,1 / 0,25 / 0,5). La PSNR/SSIM de `culling` se mide frente a `apagado`; `inf` significa imagen idéntica.
+
+**Limitaciones.** La lectura en el mismo fotograma espera a la GPU una vez por fotograma. En la escena por defecto (objetos pequeños dispersos) se tapan pocas cosas, así que el culling ahorra poco o incluso cuesta más de lo que ahorra; la escena densa de E12 muestra el caso favorable.
 
 ### Extensión opcional: jerarquía de esferas al estilo QSplat
 
@@ -332,7 +453,7 @@ Para regenerarlas (son reproducibles bit a bit): `.venv\Scripts\python.exe tools
 
 - El renderer 3D posee su framebuffer W×H de tamaño fijo (de `settings.json`); su textura de color es la entrada de la etapa de imagen. Es un componente con recursos GL, no un lector pasivo de píxeles como el vídeo.
 - La relajación de R2 se aplica solo a `src\scene3d\` y `shaders\scene3d\`, de forma acotada y verificable, igual que R1.4 se relajó solo para el vídeo.
-- Sin culling de ningún tipo; el estado de caras traseras queda fijo (desactivado) y documentado, no es una variable de experimento.
+- Sin culling de ningún tipo, salvo el occlusion culling de la Fase 11 (F2, apagado por defecto); el estado de caras traseras queda fijo (desactivado) y documentado, no es una variable de experimento.
 - OpenMesh y fast-simplification son opcionales (`requirements-3d.txt`); sin ellas el modo 3D procedural funciona íntegro y pedir decimación externa termina con código 5.
 - Las métricas PSNR/SSIM se implementan en numpy (sin scipy ni skimage), para no añadir dependencias.
 

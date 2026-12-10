@@ -210,3 +210,117 @@ def wire_segments(volume) -> np.ndarray:
     if isinstance(volume, Sphere):
         return sphere_wire(volume)
     return box_wire(volume)
+
+
+# --- primitivas para la BVH sobre instancias (Fase 10, tarea 44; R33.3) ----
+# Puras y en float64. Sin culling (G17): solo sirven para construir y medir la
+# jerarquía, nunca para descartar objetos.
+
+
+def merge_spheres(a: Sphere, b: Sphere) -> Sphere:
+    """Esfera mínima que contiene a las esferas `a` y `b`.
+
+    Si una contiene a la otra, se devuelve la mayor. Si no, el diámetro va del punto
+    de `a` más alejado de `b` al punto de `b` más alejado de `a`.
+    """
+    ca = np.asarray(a.center, dtype=np.float64)
+    cb = np.asarray(b.center, dtype=np.float64)
+    ra, rb = float(a.radius), float(b.radius)
+    diff = cb - ca
+    d = float(np.linalg.norm(diff))
+    if d + rb <= ra:
+        return Sphere(center=ca.copy(), radius=ra)
+    if d + ra <= rb:
+        return Sphere(center=cb.copy(), radius=rb)
+    radius = 0.5 * (d + ra + rb)
+    center = ca + diff * ((radius - ra) / d)
+    return Sphere(center=center, radius=radius)
+
+
+def aabb_union(boxes) -> AABB:
+    """AABB mínima que contiene todas las cajas de `boxes` (iterable no vacío)."""
+    boxes = list(boxes)
+    if not boxes:
+        raise ValueError("aabb_union necesita al menos una caja")
+    mins = np.array([np.asarray(b.min, dtype=np.float64) for b in boxes])
+    maxs = np.array([np.asarray(b.max, dtype=np.float64) for b in boxes])
+    return AABB(min=mins.min(axis=0), max=maxs.max(axis=0))
+
+
+def surface_area(mins, maxs) -> np.ndarray:
+    """Área de superficie de cajas dadas por sus esquinas (vectorizado, (..., 3)).
+
+    Las cajas vacías (min > max en algún eje) tienen área 0.
+    """
+    e = np.asarray(maxs, dtype=np.float64) - np.asarray(mins, dtype=np.float64)
+    area = 2.0 * (e[..., 0] * e[..., 1] + e[..., 1] * e[..., 2] + e[..., 2] * e[..., 0])
+    return np.where(np.any(e < 0.0, axis=-1), 0.0, area)
+
+
+def aabb_surface_area(box: AABB) -> float:
+    """Área de superficie de una AABB: 2·(xy + yz + zx). Es el coste de la SAH."""
+    return float(surface_area(box.min, box.max))
+
+
+def instance_volumes(base_volume, centers, scales):
+    """Volúmenes en mundo de N instancias de una malla base (vectorizado, G18).
+
+    Cada instancia aplica `p' = c_i + s_i·p` (escala uniforme + traslación, sin
+    rotación), así que el volumen transformado contiene exactamente los vértices
+    transformados. Devuelve:
+
+    - Sphere → (centros (N,3), radios (N,))
+    - AABB   → (mins (N,3), maxs (N,3))
+    - OBB    → (centros (N,3), ejes (3,3) comunes, semiejes (N,3))
+    """
+    c = np.asarray(centers, dtype=np.float64).reshape(-1, 3)
+    s = np.asarray(scales, dtype=np.float64).reshape(-1)
+    if len(c) != len(s):
+        raise ValueError("centers y scales deben tener el mismo número de instancias")
+    if isinstance(base_volume, Sphere):
+        bc = np.asarray(base_volume.center, dtype=np.float64)
+        return c + s[:, None] * bc, s * float(base_volume.radius)
+    if isinstance(base_volume, AABB):
+        lo = np.asarray(base_volume.min, dtype=np.float64)
+        hi = np.asarray(base_volume.max, dtype=np.float64)
+        # s > 0 (escalas positivas): el orden min/max se conserva.
+        return c + s[:, None] * lo, c + s[:, None] * hi
+    if isinstance(base_volume, OBB):
+        bc = np.asarray(base_volume.center, dtype=np.float64)
+        h = np.asarray(base_volume.half_extents, dtype=np.float64)
+        axes = np.asarray(base_volume.axes, dtype=np.float64)
+        return c + s[:, None] * bc, axes.copy(), s[:, None] * h
+    raise TypeError("instance_volumes espera una Sphere, AABB u OBB")
+
+
+_CORNER_SIGNS = np.array(
+    [[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=np.float64
+)
+
+
+def obb_corners_batch(centers, axes, half_extents) -> np.ndarray:
+    """Esquinas (N, 8, 3) de N OBB, en el mismo orden que OBB.corners().
+
+    `axes` puede ser (3,3) común a todas o (N,3,3) por caja (filas = ejes).
+    """
+    c = np.asarray(centers, dtype=np.float64).reshape(-1, 3)
+    h = np.asarray(half_extents, dtype=np.float64).reshape(-1, 3)
+    a = np.asarray(axes, dtype=np.float64)
+    local = _CORNER_SIGNS[None, :, :] * h[:, None, :]  # (N, 8, 3)
+    if a.ndim == 2:
+        world = local @ a
+    else:
+        world = np.einsum("nkj,nji->nki", local, a)
+    return c[:, None, :] + world
+
+
+def aabb_corners_batch(mins, maxs) -> np.ndarray:
+    """Esquinas (N, 8, 3) de N AABB, en el mismo orden que aabb_corners()."""
+    lo = np.asarray(mins, dtype=np.float64).reshape(-1, 3)
+    hi = np.asarray(maxs, dtype=np.float64).reshape(-1, 3)
+    center = 0.5 * (lo + hi)
+    half = 0.5 * (hi - lo)
+    return center[:, None, :] + _CORNER_SIGNS[None, :, :] * half[:, None, :]
+
+
+BOX_EDGES = _BOX_EDGES

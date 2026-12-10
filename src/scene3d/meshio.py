@@ -65,24 +65,114 @@ def _triangulate(face_indices: list[int]) -> list[tuple[int, int, int]]:
     return [(face_indices[0], face_indices[i], face_indices[i + 1]) for i in range(1, len(face_indices) - 1)]
 
 
-def load_obj(path: Path) -> Mesh:
-    """Lee un OBJ (solo posiciones y caras; ignora normales/UV del archivo)."""
-    verts: list[tuple[float, float, float]] = []
-    faces: list[tuple[int, int, int]] = []
+def _decode_text(data: bytes) -> str:
+    """UTF-8 (con o sin BOM) y, si no es UTF-8 válido, Latin-1 (M2.7)."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def _logical_lines(text: str):
+    """Genera (nº de línea física inicial, línea lógica) uniendo las terminadas en `\\` (M2.6).
+
+    Se parte solo por `\\n` (y se quita `\\r`) para que caracteres como U+0085 de un
+    archivo Latin-1 no se interpreten como saltos de línea.
+    """
+    pending: list[str] = []
+    start = 0
+    for number, raw in enumerate(text.split("\n"), start=1):
+        line = raw.rstrip("\r")
+        if not pending:
+            start = number
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            pending.append(stripped[:-1])
+            continue
+        pending.append(line)
+        yield start, " ".join(pending)
+        pending = []
+    if pending:  # continuación en la última línea del archivo
+        yield start, " ".join(pending)
+
+
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _obj_error(path: Path, line_no: int, reason: str) -> MeshLoadError:
+    return MeshLoadError(f"{path}, línea {line_no}: {reason}")
+
+
+def load_obj(path: Path) -> Mesh:
+    """Lee un OBJ: posiciones `v` y caras `f` (M2.1–M2.9).
+
+    Admite caras `v`, `v/vt`, `v/vt/vn` y `v//vn` (solo se usa el índice de posición),
+    índices negativos relativos, `w`/color en `v` (se usan los tres primeros valores),
+    comentarios `#`, continuación de línea con `\\` y UTF-8 (con BOM) o Latin-1.
+    Ignora `o g s usemtl mtllib vt vn vp l p` y cualquier sentencia desconocida; las
+    normales se recalculan. Devuelve las coordenadas del archivo sin normalizar (S3).
+    """
+    path = Path(path)
+    try:
+        data = path.read_bytes()
     except OSError as exc:
         raise MeshLoadError(f"no se pudo leer {path}: {exc.strerror or exc}") from None
-    for line in text.splitlines():
+    text = _decode_text(data)
+
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int]] = []
+    for line_no, line in _logical_lines(text):
+        hash_pos = line.find("#")
+        if hash_pos >= 0:
+            line = line[:hash_pos]
         parts = line.split()
         if not parts:
             continue
-        if parts[0] == "v":
-            verts.append(tuple(float(x) for x in parts[1:4]))
-        elif parts[0] == "f":
-            idx = [int(tok.split("/")[0]) - 1 for tok in parts[1:]]  # OBJ es 1-based
+        keyword = parts[0]
+        if keyword == "v":
+            values = parts[1:4]
+            if len(values) < 3:
+                raise _obj_error(
+                    path, line_no,
+                    f"el vértice tiene {len(values)} valores y necesita al menos 3 (x y z)",
+                )
+            try:
+                xyz = tuple(float(x) for x in values)
+            except ValueError:
+                raise _obj_error(
+                    path, line_no, f"el vértice tiene un valor no numérico: {' '.join(values)}"
+                ) from None
+            if not all(abs(c) <= _FLOAT32_MAX for c in xyz):  # NaN, inf o desborde de float32
+                raise _obj_error(
+                    path, line_no,
+                    f"el vértice {len(verts) + 1} tiene una coordenada NaN, infinita o fuera del rango de float32: {' '.join(values)}",
+                )
+            verts.append(xyz)
+        elif keyword == "f":
+            n = len(verts)
+            idx: list[int] = []
+            for tok in parts[1:]:
+                head = tok.split("/", 1)[0]
+                try:
+                    k = int(head)
+                except ValueError:
+                    raise _obj_error(
+                        path, line_no, f"índice de cara no válido: '{tok}'"
+                    ) from None
+                if k == 0:
+                    raise _obj_error(
+                        path, line_no, "índice de cara 0 no válido (los índices OBJ empiezan en 1)"
+                    )
+                i = k - 1 if k > 0 else n + k  # OBJ es 1-based; -1 = último vértice definido
+                if not (0 <= i < n):
+                    raise _obj_error(
+                        path, line_no,
+                        f"índice de cara {k} fuera de rango (hay {n} vértices definidos hasta esta línea)",
+                    )
+                idx.append(i)
             if len(idx) >= 3:
                 faces.extend(_triangulate(idx))
+        # resto de sentencias (o g s usemtl mtllib vt vn vp l p y desconocidas): se ignoran
     if not verts or not faces:
         raise MeshLoadError(f"{path} no contiene vértices y caras válidos")
     return _mesh_from(np.array(verts, dtype=np.float32), np.array(faces, dtype=np.uint32))
@@ -125,6 +215,42 @@ def load_ply(path: Path) -> Mesh:
     if not verts or not faces:
         raise MeshLoadError(f"{path} no contiene vértices y caras válidos")
     return _mesh_from(np.array(verts, dtype=np.float32), np.array(faces, dtype=np.uint32))
+
+
+# --- escritura de OBJ (Escritor_OBJ, M3) --------------------------------
+
+def _comment_text(text: str) -> str:
+    """Texto en una sola línea para la cabecera: los saltos de línea pasan a espacios."""
+    return " ".join(str(text).splitlines()).strip()
+
+
+def write_obj_str(mesh: Mesh, name: str, license_line: str) -> str:
+    """Serializa una malla a texto OBJ en forma normal (M3.1).
+
+    Cabecera de comentarios con el nombre del modelo y la licencia, una línea
+    `v x y z` por vértice y una línea `f a b c` por triángulo (índices 1-based).
+    Cada coordenada se escribe con `"%.9g"` sobre el valor `float32`: 9 cifras
+    significativas bastan para que `load_obj` recupere el mismo `float32` bit a bit
+    (M3.2) y para que escribir lo leído reproduzca el mismo texto (M3.3).
+    Saltos de línea `\\n` y salto final, independientes de la plataforma.
+    """
+    verts = np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3)
+    faces = np.asarray(mesh.indices, dtype=np.int64).reshape(-1, 3)
+    lines = [f"# {_comment_text(name)}", f"# {_comment_text(license_line)}"]
+    for x, y, z in verts.tolist():  # tolist() da el float64 exacto de cada float32
+        lines.append("v %.9g %.9g %.9g" % (x, y, z))
+    for a, b, c in (faces + 1).tolist():  # OBJ es 1-based
+        lines.append(f"f {a} {b} {c}")
+    return "\n".join(lines) + "\n"
+
+
+def write_obj(mesh: Mesh, path, name: str, license_line: str) -> None:
+    """Escribe la malla en `path` con `write_obj_str` (M3.1).
+
+    Se escribe en modo binario (UTF-8) para que el archivo sea idéntico byte a byte
+    en todas las plataformas: en Windows el modo texto convertiría `\\n` en `\\r\\n`.
+    """
+    Path(path).write_bytes(write_obj_str(mesh, name, license_line).encode("utf-8"))
 
 
 def load_mesh(path) -> Mesh:
@@ -201,16 +327,26 @@ def decimation_levels(mesh: Mesh, n_levels: int = 5) -> list[Mesh]:
     """Niveles de LOD de una malla externa por decimación progresiva (R29.3).
 
     Nivel 0 = malla completa; cada nivel siguiente decima a la mitad de triángulos.
-    Lanza Missing3DDependencyError (código 5) si no hay backend de decimación
-    (R29.4). El número de triángulos es decreciente, como con las procedurales.
+    Se generan como máximo `n_levels` niveles (M10.1). Un nivel solo se conserva si
+    no está vacío y tiene estrictamente menos triángulos que el anterior; en cuanto la decimación
+    deja de reducir se detiene (M10.2). Así una malla muy pequeña (tetraedro, cubo)
+    puede quedarse con 1 a 5 niveles y el nº de triángulos es estrictamente
+    decreciente. Lanza Missing3DDependencyError (código 5) si no hay backend de
+    decimación (R29.4, M10.4): la primera decimación se intenta siempre que
+    `n_levels > 1`, aunque la malla sea diminuta.
     """
     if n_levels < 1:
         raise ValueError("n_levels debe ser >= 1")
     levels = [mesh]
     current = mesh
     for _ in range(1, n_levels):
-        current = decimate(current, target_ratio=0.5)  # lanza código 5 si falta backend
-        levels.append(current)
+        nxt = decimate(current, target_ratio=0.5)  # lanza código 5 si falta backend
+        if nxt.triangle_count == 0 or nxt.triangle_count >= current.triangle_count:
+            # La decimación ya no reduce, o ha vaciado la malla (p. ej. un cubo de 12
+            # triángulos): un nivel sin triángulos no es un nivel de LOD válido.
+            break
+        levels.append(nxt)
+        current = nxt
     return levels
 
 

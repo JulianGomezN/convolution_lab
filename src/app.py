@@ -11,7 +11,7 @@ from __future__ import annotations
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -32,7 +32,7 @@ from src.shader_loader import load_program
 from src.texture_loader import ImageLoadError, create_texture, load_image
 from src.scene3d import source as scene3d_source
 from src.scene3d import state3d as s3d
-from src.scene3d.controller import SceneController
+from src.scene3d.controller import LoadOutcome, SceneController
 
 APP_NAME = st.APP_NAME
 # Panel lateral único a la izquierda de ancho fijo; la imagen va pegada a su
@@ -44,6 +44,15 @@ PANEL_WIDTH = 340
 # con 3 filas de parámetros). 640 lo cubre con ~70 px de holgura inferior para que
 # la sección CONTROLES y el marco de la imagen nunca queden recortados.
 PANEL_MIN_HEIGHT = 640
+# Con --scene3d el panel añade la sección ESCENA 3D (modelo, LOD, render, niveles,
+# BVH, oclusión y avisos), así que la ventana es al menos así de alta. El test del
+# panel 3D comprueba que el caso más largo cabe con holgura inferior.
+PANEL_MIN_HEIGHT_3D = 780
+# Columnas de las filas etiqueta/valor del panel 3D y alto de cada línea.
+PANEL_3D_LABEL_W = 74
+PANEL_3D_LINE_H = 16
+# Ancho útil del panel: margen izquierdo de 16 px y filo de acento de 2 px a la derecha.
+PANEL_TEXT_RIGHT = PANEL_WIDTH - 10
 # Descripciones cortas de cada modo de borde para la leyenda del panel.
 EDGE_DESCRIPTIONS = {
     st.BORDER_ZERO: "fuera=0",
@@ -102,7 +111,19 @@ KEY_MAP_3D = {
     glfw.KEY_T: s3d.KEY_VOLUME_CYCLE,
     glfw.KEY_F: s3d.KEY_HYSTERESIS_TOGGLE,
     glfw.KEY_Z: s3d.KEY_WIREFRAME_TOGGLE,
+    # BVH sobre las instancias (Fase 10, R35.1).
+    glfw.KEY_I: s3d.KEY_LOD_MODE_CYCLE,
+    glfw.KEY_W: s3d.KEY_BVH_WIRE,
+    glfw.KEY_Q: s3d.KEY_BVH_DEPTH_DOWN,
+    glfw.KEY_E: s3d.KEY_BVH_DEPTH_UP,
+    # Occlusion queries (Fase 11, R40.1).
+    glfw.KEY_F2: s3d.KEY_OCCLUSION_CYCLE,
+    # Selector_de_Modelo (spec carga-modelos-obj, M7.1, M7.2).
+    glfw.KEY_A: s3d.KEY_MODEL_PREV,
+    glfw.KEY_D: s3d.KEY_MODEL_NEXT,
 }
+# Paso en el catálogo de cada tecla de modelo (M7.1, M7.2).
+_MODEL_STEP = {s3d.KEY_MODEL_PREV: -1, s3d.KEY_MODEL_NEXT: +1}
 # Flechas y RePág/AvPág compartidas: su destino (cámara 3D o Canny 2D) lo decide el
 # Modo_Control_3D (R24.2, R24.3).
 _SHARED_3D_FROM_2D = {
@@ -148,14 +169,64 @@ class GLContextError(Exception):
     """GLFW no se inicia, la ventana no se crea o OpenGL < 3.3 (código de salida 3)."""
 
 
-def window_size(image_size: tuple[int, int]) -> tuple[int, int]:
+def window_size(image_size: tuple[int, int], min_height: int = PANEL_MIN_HEIGHT) -> tuple[int, int]:
     """Tamaño de ventana: panel lateral + imagen a su derecha, sin reescalar (R3.x).
 
-    El alto es el de la imagen pero nunca menor que PANEL_MIN_HEIGHT, para que el
-    panel de parámetros quepa completo aunque la imagen sea baja.
+    El alto es el de la imagen pero nunca menor que `min_height` (PANEL_MIN_HEIGHT, o
+    PANEL_MIN_HEIGHT_3D con la escena 3D), para que el panel quepa completo aunque la
+    imagen sea más baja; la imagen se centra en vertical.
     """
     width, height = image_size
-    return PANEL_WIDTH + width, max(height, PANEL_MIN_HEIGHT)
+    return PANEL_WIDTH + width, max(height, min_height)
+
+
+def fit_text(text: str, font, max_width: float, sep: str = s3d.PANEL_SEP) -> list[str]:
+    """Parte `text` en líneas que caben en `max_width` píxeles con `font`.
+
+    Primero agrupa los datos separados por `sep` (cada dato queda entero en una
+    línea); un dato que no cabe solo se parte por palabras, y una palabra que no cabe
+    sola se recorta con '…'. Así ningún texto del panel se sale por la derecha.
+    """
+    def width(s: str) -> float:
+        return font.getlength(s)
+
+    def shorten(word: str) -> str:
+        if width(word) <= max_width:
+            return word
+        while word and width(word + "…") > max_width:
+            word = word[:-1]
+        return word + "…"
+
+    def pieces(chunk: str) -> list[str]:
+        if width(chunk) <= max_width:
+            return [chunk]
+        out, line = [], ""
+        for word in chunk.split():
+            word = shorten(word)
+            cand = f"{line} {word}" if line else word
+            if width(cand) <= max_width:
+                line = cand
+            else:
+                if line:
+                    out.append(line)
+                line = word
+        if line:
+            out.append(line)
+        return out or [""]
+
+    lines, line = [], ""
+    for chunk in str(text).split(sep):
+        for piece in pieces(chunk):
+            cand = f"{line}{sep}{piece}" if line else piece
+            if width(cand) <= max_width:
+                line = cand
+            else:
+                if line:
+                    lines.append(line)
+                line = piece
+    if line:
+        lines.append(line)
+    return lines or [""]
 
 
 def image_viewport(window_size: tuple[int, int], image_size: tuple[int, int]) -> tuple[int, int, int, int]:
@@ -180,6 +251,7 @@ PANEL_HEADER = (120, 134, 158, 255)
 PANEL_VALUE = (226, 233, 242, 255)
 PANEL_TITLE = (247, 203, 108, 255)
 PANEL_DIM = (150, 160, 176, 255)
+PANEL_WARN = (240, 160, 90, 255)  # avisos del Selector/Receptor de modelos
 
 
 def _load_font(size: int):
@@ -196,6 +268,58 @@ def _warn(msg: str) -> None:
     print(f"Aviso: {msg}", file=sys.stderr)
 
 
+@dataclass(frozen=True)
+class DropPlan:
+    """Decisión del Receptor_de_Arrastre ante archivos soltados (M8.1–M8.3, M8.7).
+
+    `path` es el archivo a importar (el primer `.obj`/`.ply`) o None si no hay que
+    importar nada. `ignored` cuenta los archivos soltados que no se procesan.
+    `message` es el texto en español para consola y panel, o None si no hace falta.
+    """
+
+    path: Path | None
+    ignored: int
+    message: str | None
+
+
+def _files_word(n: int) -> str:
+    return "archivo soltado" if n == 1 else "archivos soltados"
+
+
+def plan_drop(paths, is_scene3d: bool) -> DropPlan:
+    """Función pura: qué hacer con los archivos soltados sobre la ventana (M8).
+
+    - Con imagen o vídeo (`is_scene3d=False`) se ignoran todos (M8.7).
+    - Con `--scene3d` se elige el primer archivo con extensión `.obj`/`.ply`, sin
+      distinguir mayúsculas (M8.1); los demás se cuentan como ignorados (M8.2).
+    - Si ninguno es admitido, no se importa nada y se muestran las extensiones
+      admitidas (M8.3).
+    """
+    paths = [Path(p) for p in (paths or ())]
+    n = len(paths)
+    if not is_scene3d:
+        return DropPlan(
+            None, n,
+            f"Subir modelos solo funciona con --scene3d; se ignoran {n} {_files_word(n)}.",
+        )
+    chosen = next((p for p in paths if p.suffix.lower() in scene3d_source.MESH_SUFFIXES), None)
+    if chosen is None:
+        admitidas = ", ".join(sorted(scene3d_source.MESH_SUFFIXES))
+        return DropPlan(
+            None, n,
+            f"Ningún archivo soltado es un modelo admitido (extensiones admitidas: {admitidas}); "
+            "se mantiene el modelo actual.",
+        )
+    ignored = n - 1
+    message = None
+    if ignored:
+        message = (
+            f"Se importa '{chosen.name}' y se ignoran {ignored} {_files_word(ignored)}: "
+            "solo se procesa el primer .obj/.ply."
+        )
+    return DropPlan(chosen, ignored, message)
+
+
 class App:
     def __init__(
         self,
@@ -205,10 +329,17 @@ class App:
         source=None,
         scene=None,
         now=time.perf_counter,
+        scene_catalog=None,
     ):
         # Con `source` (vídeo o animación), `image` es su frame 0.
         self.source = source
         self.scene = scene  # Scene3DSource; renderiza la entrada en vivo (G1)
+        # (catálogo, posición) que recibe el SceneController al crearse (M7.11).
+        self.scene_catalog = scene_catalog
+        # Último resultado del Selector_de_Modelo (LoadOutcome) para panel/título (M7.9).
+        self.last_model_outcome = None
+        # Último mensaje del Receptor_de_Arrastre (ignorados, rechazo, aviso) (M8.2–M8.4).
+        self.last_drop_message = None
         self.scene_renderer = None  # SceneRenderer; se crea con el contexto
         self.scene_ctrl = None  # SceneController; coordina estado 3D, cámara y render
         self.player = None  # Player; se crea con el contexto si hay source
@@ -219,7 +350,8 @@ class App:
         self.image_path = Path(image_path)
         self.height, self.width = image.shape[:2]
         self.size = (self.width, self.height)
-        self.window_size = window_size(self.size)
+        min_height = PANEL_MIN_HEIGHT_3D if scene is not None else PANEL_MIN_HEIGHT
+        self.window_size = window_size(self.size, min_height)
         self.window = None
         self.ctx = None
         self.last_glfw_error = None
@@ -288,6 +420,8 @@ class App:
 
         glfw.set_key_callback(self.window, self._on_key)
         glfw.set_cursor_pos_callback(self.window, self._on_cursor_pos)
+        # Receptor_de_Arrastre: archivos soltados desde el explorador (M8).
+        glfw.set_drop_callback(self.window, self._on_drop)
         # Sin esto, Windows deja la ventana en negro tras minimizarla o taparla.
         glfw.set_window_refresh_callback(self.window, self._on_refresh)
         glfw.set_window_title(self.window, self._title())
@@ -340,6 +474,8 @@ class App:
             # Etapa 3D (G1): el renderer posee el FBO; su textura de color es la
             # entrada del Processor, en lugar de una textura creada desde una imagen.
             self.scene_ctrl = SceneController(ctx, self.scene, self.scene.settings)
+            if self.scene_catalog is not None:
+                self.scene_ctrl.set_catalog(*self.scene_catalog)
             self.scene_ctrl.render()  # primer render para tener contenido
             self.input_tex = self.scene_ctrl.color_texture  # no se libera aquí (lo hace el renderer)
             self.player = None
@@ -410,10 +546,112 @@ class App:
         """Aplica una tecla de la etapa 3D (state3d) y re-renderiza si cambió (R24)."""
         if self.scene_ctrl is None:
             return
+        if key3d in _MODEL_STEP:
+            self.step_model(_MODEL_STEP[key3d])
+            return
         if self.scene_ctrl.handle_key(key3d):
             # El estado 3D cambió: hay que re-renderizar la escena y reprocesar.
             self.state = replace(self.state, dirty=True)
             glfw.set_window_title(self.window, self._title())
+
+    def step_model(self, step: int) -> None:
+        """A/D: relee el catálogo del disco y carga el modelo anterior/siguiente (M7.1–M7.3).
+
+        Imprime el resultado en consola (M7.8–M7.10) y pide re-render y reproceso. Un
+        modelo rechazado o la falta de backend mantienen el modelo anterior sin
+        terminar la app (M7.9, M7.10).
+        """
+        try:
+            outcome = self.scene_ctrl.step_model(step)
+        except Exception as exc:  # noqa: BLE001 - un modelo nunca debe tumbar la app
+            _warn(f"no se pudo cambiar de modelo: {exc}")
+            return
+        self.last_model_outcome = outcome
+        self.last_drop_message = None  # el aviso del arrastre ya no aplica al modelo nuevo
+        if outcome.ok:
+            print(outcome.message())
+        else:
+            _warn(outcome.message())
+        self.state = replace(self.state, dirty=True)
+        if self.window is not None:
+            glfw.set_window_title(self.window, self._title())
+
+    def _on_drop(self, window, paths):
+        """Callback de GLFW al soltar archivos sobre la ventana (M8)."""
+        try:
+            self.drop_files(paths)
+        except Exception as exc:  # noqa: BLE001 - un arrastre nunca debe tumbar la app
+            _warn(f"no se pudo procesar el arrastre: {exc}")
+
+    def drop_files(self, paths, imported_dir=None) -> None:
+        """Receptor_de_Arrastre: importa el primer `.obj`/`.ply` y lo carga (M8.1–M8.7).
+
+        Un rechazo del Validador_de_Modelos o la falta de backend mantienen el modelo
+        actual y se informan en consola y panel, sin terminar la app (M8.4, M8.6).
+        """
+        plan = plan_drop(paths, self.scene_ctrl is not None)
+        if self.scene_ctrl is None:
+            print(plan.message)  # M8.7: solo consola; el estado 2D no cambia
+            return
+        messages = []
+        if plan.message:
+            if plan.path is None:
+                _warn(plan.message)  # M8.3
+            else:
+                print(plan.message)  # M8.2
+            messages.append(plan.message)
+        if plan.path is not None:
+            messages += self._import_and_load(plan.path, imported_dir)
+        self.last_drop_message = "\n".join(messages) if messages else None
+        self.state = replace(self.state, dirty=True)
+        if self.window is not None:
+            glfw.set_window_title(self.window, self._title())
+
+    def _import_and_load(self, path: Path, imported_dir=None) -> list[str]:
+        """Importa `path` con el Importador y, si tiene éxito, lo carga con el Selector."""
+        from src.scene3d import catalog as _catalog
+        from src.scene3d.importer import import_model
+        from src.scene3d.validator import model_limits_from_settings
+
+        ctrl = self.scene_ctrl
+        settings3d = ctrl.settings
+        kwargs = {} if imported_dir is None else {"imported_dir": imported_dir}
+        result = import_model(path, model_limits_from_settings(settings3d), **kwargs)
+        messages = []
+        if not result.ok:  # M8.4: importados/ sin cambios, se mantiene el modelo
+            _warn(f"no se pudo importar el modelo soltado.\n{result.message}")
+            self.last_model_outcome = LoadOutcome(ok=False, name=path.name, reason=result.message)
+            return [result.message]
+        print(result.message)  # importado o ya_existía (M8.5)
+        messages.append(result.message)
+        for warning in result.warnings:
+            _warn(warning)
+            messages.append(warning)
+
+        # Catálogo releído del disco; se conserva la entrada "(línea de comandos)".
+        cat_kwargs = {"shapes": settings3d.shapes}
+        if imported_dir is not None:
+            cat_kwargs["imported_dir"] = imported_dir
+        fresh = _catalog.build_catalog(**cat_kwargs)
+        catalog, _ = _catalog.step_catalog(ctrl.catalog, ctrl.catalog_index, fresh, 0)
+        index = next(
+            (i for i, e in enumerate(catalog)
+             if e.path is not None and _catalog._same_path(e.path, result.path)),
+            None,
+        )
+        if index is None:
+            entry = _catalog.CatalogEntry(
+                result.path.name, _catalog.ORIGIN_IMPORTED, result.path, _catalog.LICENSE_USER
+            )
+            catalog.append(entry)
+            index = len(catalog) - 1
+        outcome = ctrl.load_entry(catalog[index], index, catalog)
+        self.last_model_outcome = outcome
+        if outcome.ok:
+            print(outcome.message())
+        else:
+            _warn(outcome.message())  # p. ej. falta de backend (M8.6, M7.10)
+        return messages
 
     def apply_key(self, key: str) -> None:
         """Aplica una tecla de state.py: nuevo estado, acción, consola y título."""
@@ -527,6 +765,9 @@ class App:
         title = st.title(self.state, self.image_path.name, self.size, self.last_gpu_ms)
         if self.scene_ctrl is not None:
             # Con escena 3D: estado del LOD y estadísticas tras el tiempo de GPU (R25.7).
+            model = self._model_label()
+            if model:
+                title += " | " + model  # nombre, k/n y triángulos del nivel 0 (M7.7)
             title += " | " + s3d.status_label(self.scene_ctrl.state3d)
             stats = self.scene_ctrl.stats_label()
             if stats:
@@ -536,16 +777,53 @@ class App:
             title += " | " + playback.title_suffix(self.player, self.now())
         return title
 
-    def _scene3d_rows(self) -> list[str]:
-        """Filas pequeñas de la sección ESCENA 3D del panel (R25.7)."""
+    def _scene3d_pairs(self) -> list[tuple[str, str]]:
+        """Filas (etiqueta, valor) de la sección ESCENA 3D (R25.7, R35.3, R40.3, M7.7).
+
+        El título conserva las etiquetas largas de siempre; el panel usa estas filas
+        cortas, una idea por fila, que `_draw_panel` ajusta al ancho.
+        """
         ctrl = self.scene_ctrl
-        st3 = ctrl.state3d
-        rows = [
-            s3d.status_label(st3),
-            ctrl.stats_label() or "sin render",
-        ]
-        if self.last_gpu_ms is not None:
-            rows.append(f"GPU 2D: {self.last_gpu_ms:.2f} ms")
+        name = getattr(ctrl, "model_name", None)
+        model = None
+        if name is not None:
+            position = ctrl.catalog_position() if hasattr(ctrl, "catalog_position") else None
+            model = (name, position, ctrl.base_triangles)
+        tree = getattr(ctrl, "bvh", None)
+        return s3d.panel_pairs(
+            ctrl.state3d,
+            scene_size=self.scene.size,
+            instances=self.scene.settings.instances,
+            model=model,
+            stats=getattr(ctrl.source, "last_stats", None),
+            bvh_max_depth=tree.max_depth if tree is not None else None,
+            nodes_visited=getattr(ctrl, "_last_nodes_visited", None),
+            gpu_ms=self.last_gpu_ms,
+        )
+
+    def _model_label(self, max_name: int | None = None) -> str | None:
+        """Nombre, posición `k/n` y triángulos del nivel 0 del modelo actual (M7.7)."""
+        ctrl = self.scene_ctrl
+        name = getattr(ctrl, "model_name", None)
+        if ctrl is None or name is None:
+            return None
+        position = ctrl.catalog_position() if hasattr(ctrl, "catalog_position") else None
+        return s3d.model_label(name, position, ctrl.base_triangles, max_name=max_name)
+
+    def _model_message_rows(self) -> list[str]:
+        """Último rechazo/aviso del Selector y del Receptor, en filas cortas (M7.9, M7.10, M8.2–M8.4)."""
+        rows = []
+        failure = None
+        outcome = self.last_model_outcome
+        if outcome is not None and not outcome.ok:
+            failure = outcome.message()
+            # El texto completo va a la consola; en el panel, como mucho 2 filas.
+            rows += s3d.message_rows(failure, max_rows=2)
+        drop = self.last_drop_message
+        if drop:
+            # Sin repetir el motivo de rechazo que ya muestra el Selector.
+            lines = [ln for ln in drop.splitlines() if not (failure and ln.strip() and ln.strip() in failure)]
+            rows += s3d.message_rows("\n".join(lines), max_rows=1)
         return rows
 
     def _video_rows(self) -> list[str]:
@@ -647,15 +925,24 @@ class App:
         draw.text((margin, y), "CONVOLUCIÓN", font=self.font_title, fill=PANEL_TITLE)
         y += 30
 
-        if self.scene_ctrl is not None:
-            # ESCENA 3D (sustituye a IMAGEN, R22; estadísticas R25.7).
+        is_3d = self.scene_ctrl is not None
+        if is_3d:
+            # ESCENA 3D (sustituye a IMAGEN, R22; estadísticas R25.7): etiqueta a la
+            # izquierda y valor ajustado al ancho a la derecha; nada se corta.
             header("Escena 3D")
-            w3, h3 = self.scene.size
-            value(f"{w3} x {h3}  ({self.scene.settings.instances} inst.)", fill=PANEL_DIM, font=self.font_small)
-            for line in self._scene3d_rows():
-                draw.text((margin, y), line, font=self.font_small, fill=PANEL_DIM)
-                y += 18
-            gap()
+            value_x = margin + PANEL_3D_LABEL_W
+            value_w = PANEL_TEXT_RIGHT - value_x
+            for label, val in self._scene3d_pairs():
+                draw.text((margin, y), label, font=self.font_small, fill=PANEL_HEADER)
+                for line in fit_text(val, self.font_small, value_w):
+                    draw.text((value_x, y), line, font=self.font_small, fill=PANEL_VALUE)
+                    y += PANEL_3D_LINE_H
+            # Avisos del Selector/Receptor de modelos (M7.9, M8.2–M8.4), en color de aviso.
+            for row in self._model_message_rows():
+                for line in fit_text(row, self.font_small, PANEL_TEXT_RIGHT - margin, sep="\n"):
+                    draw.text((margin, y), line, font=self.font_small, fill=PANEL_WARN)
+                    y += PANEL_3D_LINE_H
+            gap(10)
         elif self.player is not None:
             # VÍDEO (sustituye a IMAGEN, R8.1–R8.4).
             header("Vídeo")
@@ -688,7 +975,22 @@ class App:
         # BORDE: modo activo y leyenda de los cuatro modos.
         header("Borde")
         value(st.BORDER_NAMES[self.state.border].upper(), fill=accent)
-        for border in range(len(st.BORDER_NAMES)):
+        # Con la escena 3D, leyenda compacta (dos bordes por fila, sin descripción)
+        # para dejar sitio a la sección ESCENA 3D.
+        borders = range(len(st.BORDER_NAMES)) if not is_3d else ()
+        if is_3d:
+            for row_start in range(0, len(st.BORDER_NAMES), 2):
+                for col, border in enumerate(range(row_start, min(row_start + 2, len(st.BORDER_NAMES)))):
+                    x = margin + col * 150
+                    active = border == self.state.border
+                    draw.rectangle((x, y + 3, x + 11, y + 14), fill=EDGE_COLORS[border])
+                    prefix = "> " if active else "  "
+                    draw.text(
+                        (x + 20, y), f"{prefix}{st.BORDER_NAMES[border]}", font=self.font_small,
+                        fill=PANEL_VALUE if active else PANEL_DIM,
+                    )
+                y += 18
+        for border in borders:
             color = EDGE_COLORS[border]
             active = border == self.state.border
             sw_top = y + 3
@@ -712,7 +1014,8 @@ class App:
         controls = [
             "1-8 kernel   B borde   M modo",
             "C canny   L lupa   G captura",
-            "Esp pausa  . , frame  O bucle  H ayuda" if self.player is not None else "H ayuda completa",
+            "Esp pausa  . , frame  O bucle  H ayuda" if self.player is not None
+            else ("H ayuda completa (incluye 3D)" if is_3d else "H ayuda completa"),
         ]
         for line in controls:
             draw.text((margin, y), line, font=self.font_small, fill=PANEL_DIM)
@@ -918,6 +1221,57 @@ def run_video(path) -> int:
     return 0
 
 
+def scene_catalog_for(settings_scene3d, mesh_path=None) -> tuple[list, int]:
+    """Catálogo_de_Modelos y posición inicial para `--scene3d [RUTA]` (M7.11).
+
+    Sin ruta, la posición es el Modelo_Procedural (0). Con ruta, `with_cmdline_entry`
+    la sitúa en su entrada o la añade como "(línea de comandos)".
+    """
+    from src.scene3d import catalog as _catalog
+
+    entries = _catalog.build_catalog(shapes=settings_scene3d.shapes)
+    if mesh_path is None:
+        return entries, 0
+    return _catalog.with_cmdline_entry(entries, mesh_path)
+
+
+def list_models(settings_scene3d) -> int:
+    """--list-models: una fila por entrada del catálogo, sin crear ventana (M1.3, M1.4).
+
+    Cada fila muestra nombre, origen, licencia y nº de vértices y triángulos, o el
+    motivo del rechazo si la entrada no supera el Validador_de_Modelos. Código 0.
+    """
+    from src.scene3d import catalog as _catalog
+    from src.scene3d.validator import model_limits_from_settings
+
+    limits = model_limits_from_settings(settings_scene3d)
+    entries = _catalog.build_catalog(shapes=settings_scene3d.shapes)
+    print(f"Catálogo de modelos 3D ({len(entries)} entradas):")
+    for i, entry in enumerate(entries, start=1):
+        licencia, n_v, n_t, motivo = _catalog.describe_entry(entry, limits)
+        head = f"{i:3d}. {entry.name} | origen: {entry.origin} | licencia: {licencia}"
+        if motivo is not None:
+            print(f"{head} | rechazado: {motivo}")
+        else:
+            print(f"{head} | {n_v} vértices | {n_t} triángulos")
+    return 0
+
+
+def import_model_cli(path, settings_scene3d) -> int:
+    """--import-model RUTA: importa sin crear ventana; 0 si se importa o ya existía, 2 si no (M5)."""
+    from src.scene3d.importer import import_model
+    from src.scene3d.validator import model_limits_from_settings
+
+    result = import_model(path, model_limits_from_settings(settings_scene3d))
+    if not result.ok:
+        print(f"No se pudo importar el modelo.\n{result.message}", file=sys.stderr)
+        return 2
+    print(result.message)
+    for warning in result.warnings:
+        _warn(warning)
+    return 0
+
+
 def run_scene3d(settings_scene3d, mesh_path=None, settings_path: Path = SETTINGS_PATH) -> int:
     """Abre la escena 3D como fuente de entrada y ejecuta el bucle (R22.1).
 
@@ -932,7 +1286,8 @@ def run_scene3d(settings_scene3d, mesh_path=None, settings_path: Path = SETTINGS
     w, h = scene.size
     placeholder = np.zeros((h, w, 4), dtype=np.uint8)
     label = scene.mesh_path.name if scene.mesh_path is not None else "escena 3D"
-    app = App(placeholder, Path(label), settings_path=settings_path, scene=scene)
+    app = App(placeholder, Path(label), settings_path=settings_path, scene=scene,
+              scene_catalog=scene_catalog_for(settings_scene3d, scene.mesh_path))
     try:
         app.init()
         app.loop()

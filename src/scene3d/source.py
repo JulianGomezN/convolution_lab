@@ -39,23 +39,33 @@ class Scene3DOpenError(ImageLoadError):
 
     Subclase de ImageLoadError (como VideoOpenError) para que main.py la mapee al
     código de salida 2 (R32.3). No llama a ImageLoadError.__init__ (listaría
-    imágenes); lista las mallas de assets/models/.
+    imágenes); lista por separado los Modelos_Incluidos de assets/models/ y los
+    Modelos_Importados de assets/models/importados/ usando el catálogo (M1.7).
     """
 
-    def __init__(self, path, reason: str, models_dir: Path = MODELS_DIR):
+    def __init__(self, path, reason: str, models_dir: Path = MODELS_DIR,
+                 imported_dir: Path | None = None):
+        from src.scene3d import catalog  # import diferido: catalog importa este módulo
+
+        if imported_dir is None:
+            imported_dir = Path(models_dir) / "importados"
+        entries = catalog.build_catalog(models_dir, imported_dir)
         self.path = None if path is None else Path(path)
         self.reason = reason
-        self.available = available_models(models_dir)
-        listing = (
-            "\n".join(f"  - {name}" for name in self.available)
-            if self.available
-            else "  (ninguna; se genera una con la tarea 40)"
-        )
+        self.available = [e.name for e in entries if e.origin == catalog.ORIGIN_BUNDLED]
+        self.imported = [e.name for e in entries if e.origin == catalog.ORIGIN_IMPORTED]
+
+        def _listing(names, empty):
+            return "\n".join(f"  - {n}" for n in names) if names else f"  {empty}"
+
         ruta = f"Ruta: {self.path}\n" if self.path is not None else ""
         Exception.__init__(
             self,
             f"No se pudo abrir la escena 3D.\n{ruta}Motivo: {reason}\n"
-            f"Mallas en assets\\models:\n{listing}",
+            f"Modelos incluidos en assets\\models:\n"
+            f"{_listing(self.available, '(ninguno; ejecuta tools/make_model.py)')}\n"
+            f"Modelos importados en assets\\models\\importados:\n"
+            f"{_listing(self.imported, '(ninguno; usa --import-model RUTA)')}",
         )
 
 
@@ -103,7 +113,9 @@ class Scene3DSource:
         extra = f" | malla: {self.mesh_path.name}" if self.mesh_path is not None else ""
         return (
             f"Escena 3D: {w}x{h} | {self.settings.instances} instancias | "
-            f"semilla {self.settings.seed} | formas: {shapes}{extra}"
+            f"semilla {self.settings.seed} | formas: {shapes}{extra} | "
+            f"BVH SAH: hoja <= {self.settings.bvh_leaf_size}, "
+            f"{self.settings.bvh_sah_bins} bins, grupos {self.settings.bvh_group_px:g} px"
         )
 
     def close(self) -> None:

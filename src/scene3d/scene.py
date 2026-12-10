@@ -55,9 +55,20 @@ def make_instances(n: int, seed: int, base_radius: float = 1.0, extent: float = 
 
     Las posiciones se reparten en un cubo de lado 2·extent centrado en el origen; las
     escalas varían en [0.3, 1.5]. La semilla fija hace la escena reproducible.
+
+    Con n = 1 la única instancia va al origen con escala 1 (modo "modelo único"),
+    para inspeccionar un solo modelo sin réplicas.
     """
     if n < 1:
         raise ValueError("n debe ser >= 1")
+    if n == 1:
+        # Modelo único: una sola instancia en el origen (donde mira la cámara órbita)
+        # con escala 1, para ver el modelo cargado entero y sin réplicas.
+        return Instances(
+            centers=np.zeros((1, 3), dtype=np.float32),
+            scales=np.ones(1, dtype=np.float32),
+            base_radius=float(base_radius),
+        )
     rng = np.random.default_rng(seed)
     centers = rng.uniform(-extent, extent, size=(n, 3)).astype(np.float32)
     scales = rng.uniform(0.3, 1.5, size=n).astype(np.float32)
